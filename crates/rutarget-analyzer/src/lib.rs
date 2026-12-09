@@ -37,25 +37,56 @@ impl TargetAnalyzer {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let target_dir = targetdir::resolve(path);
-        if !target_dir.is_dir() {
+        // 一个项目可能同时有 target 与 target-shim（CARGO_TARGET_DIR 指定），
+        // 两者都要计入空间占用；主目录始终是配置/默认的 target。
+        let target_dirs: Vec<PathBuf> = targetdir::all(path)
+            .into_iter()
+            .filter(|dir| dir.is_dir())
+            .collect();
+        if target_dirs.is_empty() {
             return Ok(ProjectInfo {
                 name,
                 path: path.to_path_buf(),
                 target_dir: None,
+                target_dirs: Vec::new(),
                 target_size: 0,
                 breakdown: None,
                 last_build: None,
             });
         }
-        let scan = analyze_target_cancellable(&target_dir, cancel)?;
+        let multi = target_dirs.len() > 1;
+        let mut breakdown = TargetBreakdown::default();
+        let mut last_build: Option<SystemTime> = None;
+        for dir in &target_dirs {
+            let scan = analyze_target_cancellable(dir, cancel)?;
+            last_build = last_build.max(scan.last_build);
+            if multi {
+                // 多个目录时给 profile 名字加上目录前缀，避免两个 debug 混在一起
+                let prefix = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                for mut profile in scan.breakdown.profiles {
+                    profile.name = format!("{prefix}/{}", profile.name);
+                    breakdown.profiles.push(profile);
+                }
+                breakdown.total += scan.breakdown.total;
+                breakdown.other += scan.breakdown.other;
+            } else {
+                breakdown = scan.breakdown;
+            }
+        }
+        breakdown
+            .profiles
+            .sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
         Ok(ProjectInfo {
             name,
             path: path.to_path_buf(),
-            target_dir: Some(target_dir),
-            target_size: scan.breakdown.total,
-            breakdown: Some(scan.breakdown),
-            last_build: scan.last_build,
+            target_dir: target_dirs.first().cloned(),
+            target_dirs,
+            target_size: breakdown.total,
+            breakdown: Some(breakdown),
+            last_build,
         })
     }
 }
@@ -379,6 +410,36 @@ mod tests {
         assert_eq!(info.target_size, 0);
         assert!(info.breakdown.is_none());
         assert!(info.last_build.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scan_includes_target_shim() {
+        let tmp =
+            std::env::temp_dir().join(format!("rutarget-analyzer-shim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("Cargo.toml"), "[package]").unwrap();
+        for (dir, size) in [("target/debug/deps", 100), ("target-shim/debug/deps", 250)] {
+            let path = tmp.join(dir);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("file.bin"), vec![0u8; size]).unwrap();
+        }
+        fs::write(tmp.join("target-shim/CACHEDIR.TAG"), "tag").unwrap();
+
+        let info = TargetAnalyzer.scan(&tmp).unwrap();
+        assert_eq!(info.target_dirs.len(), 2);
+        // 250 + 100 字节产物，外加 target-shim 的 CACHEDIR.TAG 3 字节
+        assert_eq!(info.target_size, 353);
+        assert!(info
+            .breakdown
+            .as_ref()
+            .unwrap()
+            .profiles
+            .iter()
+            .any(|p| p.name == "target-shim/debug"));
+        assert_eq!(info.breakdown.as_ref().unwrap().debug_size(), 350);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

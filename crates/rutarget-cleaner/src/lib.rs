@@ -5,7 +5,7 @@
 
 pub mod diagnose;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
@@ -67,16 +67,45 @@ pub fn clean(project_path: &Path, level: CleanLevel) -> Result<u64> {
 /// 单个目录删除失败不会中断其余目录；cargo clean 失败时降级为手动删除
 /// 各 profile 目录，尽量释放空间并如实报告失败项。
 pub fn clean_detailed(project_path: &Path, level: CleanLevel) -> Result<CleanResult> {
-    let target = targetdir::resolve(project_path);
-    if !target.is_dir() {
+    // target 与 target-shim 等目录都要清理；all() 只把带 Cargo 产物标记的
+    // target-* 目录算进来，普通的同名前缀目录不会误删。
+    let targets: Vec<PathBuf> = targetdir::all(project_path)
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .collect();
+    if targets.is_empty() {
         return Ok(CleanResult::default());
     }
     match level {
-        CleanLevel::Incremental => Ok(remove_incremental(&target)),
-        CleanLevel::Debug => Ok(remove_named_profiles(&target, "debug")),
-        CleanLevel::Release => Ok(remove_named_profiles(&target, "release")),
-        CleanLevel::All => clean_all(project_path, &target),
+        CleanLevel::Incremental => {
+            let mut result = CleanResult::default();
+            for target in &targets {
+                merge_result(&mut result, remove_incremental(target));
+            }
+            Ok(result)
+        }
+        CleanLevel::Debug => {
+            let mut result = CleanResult::default();
+            for target in &targets {
+                merge_result(&mut result, remove_named_profiles(target, "debug"));
+            }
+            Ok(result)
+        }
+        CleanLevel::Release => {
+            let mut result = CleanResult::default();
+            for target in &targets {
+                merge_result(&mut result, remove_named_profiles(target, "release"));
+            }
+            Ok(result)
+        }
+        CleanLevel::All => clean_all(project_path, &targets),
     }
+}
+
+/// 合并多个 target 目录的清理结果
+fn merge_result(total: &mut CleanResult, part: CleanResult) {
+    total.freed += part.freed;
+    total.failures.extend(part.failures);
 }
 
 /// 删除 target 下的 incremental 缓存目录。
@@ -119,46 +148,74 @@ fn remove_named_profiles(target: &Path, name: &str) -> CleanResult {
 ///
 /// cargo clean 失败（常见于个别文件被占用或文件系统损坏）时降级为手动删除
 /// 各 profile 目录，尽量释放空间，并如实携带每条失败诊断。
-fn clean_all(project_path: &Path, target: &Path) -> Result<CleanResult> {
-    let mut latest = None;
-    let total_before = directory_size_with_mtime(target, &mut latest);
-    let output = Command::new("cargo")
-        .arg("clean")
-        .current_dir(project_path)
-        .output()
-        .map_err(|err| Error::Message(format!("无法运行 cargo clean: {err}")))?;
-    if output.status.success() {
+fn clean_all(project_path: &Path, targets: &[PathBuf]) -> Result<CleanResult> {
+    let mut total_before = 0u64;
+    for target in targets {
+        let mut latest = None;
+        total_before += directory_size_with_mtime(target, &mut latest);
+    }
+
+    // 主目录直接 cargo clean；额外目录通过 CARGO_TARGET_DIR 指定，
+    // 避免只清掉 target 而漏掉 target-shim 里的自定义 profile。
+    let mut cargo_failures = Vec::new();
+    for (ix, target) in targets.iter().enumerate() {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("clean").current_dir(project_path);
+        if ix > 0 {
+            cmd.env("CARGO_TARGET_DIR", target);
+        }
+        let output = cmd
+            .output()
+            .map_err(|err| Error::Message(format!("无法运行 cargo clean: {err}")))?;
+        if output.status.success() {
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = if stderr.trim().is_empty() {
+            format!("cargo clean 失败（退出码 {}）", output.status)
+        } else {
+            stderr.trim().to_string()
+        };
+        cargo_failures.push(CleanFailure {
+            path: diagnose::failed_path(&message).unwrap_or_else(|| target.clone()),
+            kind: diagnose::classify_failure(&message),
+            message,
+        });
+    }
+    if cargo_failures.is_empty() {
         return Ok(CleanResult {
             freed: total_before,
             failures: Vec::new(),
         });
     }
 
-    // cargo clean 失败：诊断原因（占用 / 文件系统损坏 / 其他）
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let message = if stderr.trim().is_empty() {
-        format!("cargo clean 失败（退出码 {}）", output.status)
-    } else {
-        stderr.trim().to_string()
-    };
-    let failure = CleanFailure {
-        path: diagnose::failed_path(&message).unwrap_or_else(|| target.to_path_buf()),
-        kind: diagnose::classify_failure(&message),
-        message,
-    };
-
     // 降级：手动删除各 profile 目录，绕开 cargo clean 遇错即停的行为
-    let mut result = remove_named_profiles(target, "debug");
-    let release = remove_named_profiles(target, "release");
-    let incremental = remove_incremental(target);
-    result.freed += release.freed + incremental.freed;
-    result.failures.extend(release.failures);
-    result.failures.extend(incremental.failures);
+    let mut result = CleanResult::default();
+    for target in targets {
+        merge_result(&mut result, remove_named_profiles(target, "debug"));
+        merge_result(&mut result, remove_named_profiles(target, "release"));
+        merge_result(&mut result, remove_incremental(target));
+    }
 
-    // 手动删除后 target 已清空（或不存在）说明降级成功，无需再报 cargo clean 的诊断；
-    // 否则保留诊断，让用户知道仍有内容删不掉及其原因。
-    if target.is_dir() {
-        result.failures.push(failure);
+    // 仍有目录残留时补上 cargo clean 的诊断；已被手动删除成功的不再报错。
+    for failure in cargo_failures {
+        let still_there = if failure.path.is_absolute() {
+            targets.iter().any(|target| {
+                target.is_dir()
+                    && (failure.path.starts_with(target) || target.starts_with(&failure.path))
+            })
+        } else {
+            // cargo stderr 里的路径可能是相对路径，无法精确对应，保留诊断即可
+            targets.iter().any(|target| target.is_dir())
+        };
+        if still_there
+            && !result
+                .failures
+                .iter()
+                .any(|existing| existing.path == failure.path)
+        {
+            result.failures.push(failure);
+        }
     }
     Ok(result)
 }
@@ -275,6 +332,24 @@ mod tests {
         assert!(!root.join("target/release").exists());
         assert!(!root.join("target/x86_64-pc-windows-msvc/release").exists());
         assert!(root.join("target/debug").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_debug_also_removes_target_shim() {
+        let root = std::env::temp_dir().join(format!("rutarget-clean-shim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        make_target(&root);
+        let shim = root.join("target-shim/debug/deps");
+        fs::create_dir_all(&shim).unwrap();
+        fs::write(shim.join("f.bin"), vec![0u8; 250]).unwrap();
+        fs::write(root.join("target-shim/CACHEDIR.TAG"), "tag").unwrap();
+
+        let freed = clean(&root, CleanLevel::Debug).unwrap();
+        assert_eq!(freed, 300 + 250);
+        assert!(!root.join("target/debug").exists());
+        assert!(!root.join("target-shim/debug").exists());
+        assert!(root.join("target-shim/CACHEDIR.TAG").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

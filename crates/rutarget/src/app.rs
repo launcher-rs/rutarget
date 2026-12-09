@@ -19,6 +19,7 @@ use rgpui::{
 
 use rutarget_cleaner::{CleanLevel, clean_detailed, detect_in_use};
 use rutarget_core::format::{format_date, format_relative_time, format_size};
+use rutarget_core::fsutil::project_key;
 use rutarget_core::{CancelToken, HistoryEntry, ProjectInfo, Store};
 use rutarget_scanner::Scanner;
 
@@ -32,7 +33,7 @@ fn split_roots(text: &str) -> Vec<PathBuf> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .filter(|p| seen.insert(p.clone()))
+        .filter(|p| seen.insert(project_key(p)))
         .collect()
 }
 
@@ -74,10 +75,20 @@ fn join_roots(roots: &[PathBuf]) -> String {
 
 /// 项目归属的根目录索引：取最长前缀匹配，不属于任何根返回 None
 fn root_index_of(roots: &[PathBuf], path: &Path) -> Option<usize> {
+    let key = project_key(path);
     roots
         .iter()
         .enumerate()
-        .filter(|(_, root)| path.starts_with(root))
+        .filter(|(_, root)| {
+            // 常规前缀匹配优先；历史库里的路径写法可能与当前根目录大小写不同，
+            // 再退回到规范化 key 的前缀匹配（按组件边界，避免 abc/abcd 误判）。
+            path.starts_with(root) || {
+                let root_key = project_key(root);
+                let root_key = root_key.trim_end_matches('/');
+                key.strip_prefix(root_key)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            }
+        })
         .max_by_key(|(_, root)| root.components().count())
         .map(|(ix, _)| ix)
 }
@@ -574,6 +585,8 @@ impl RutargetApp {
                     name: s.name,
                     path: s.path.clone(),
                     target_dir: (s.size > 0).then(|| s.path.join("target")),
+                    // 历史库未保存 target-shim 等目录，后台扫描完成后会补全
+                    target_dirs: Vec::new(),
                     target_size: s.size,
                     breakdown: None,
                     last_build: s.last_build,
@@ -1024,7 +1037,11 @@ impl RutargetApp {
     fn apply_infos(&mut self, infos: Vec<ProjectInfo>, cx: &mut Context<Self>) {
         let mut updated = Vec::with_capacity(infos.len());
         for info in infos {
-            if let Some(row) = self.rows.iter_mut().find(|r| r.info.path == info.path) {
+            if let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|r| project_key(&r.info.path) == project_key(&info.path))
+            {
                 row.info = info.clone();
             }
             updated.push(info);
@@ -2011,11 +2028,16 @@ impl RutargetApp {
         let ix = self.detail_ix.unwrap_or(0);
         let info = &row.info;
         let path_text = info.path.to_string_lossy().into_owned();
-        let custom_target = info
-            .target_dir
-            .as_ref()
-            .filter(|td| **td != info.path.join("target"))
-            .map(|td| format!("target: {}", td.display()));
+        let custom_target = {
+            let default_target = info.path.join("target");
+            let dirs: Vec<String> = info
+                .target_dirs
+                .iter()
+                .filter(|td| **td != default_target)
+                .map(|td| format!("target: {}", td.display()))
+                .collect();
+            (!dirs.is_empty()).then(|| dirs.join("\n"))
+        };
         let last_text = info
             .last_build
             .map(format_relative_time)
@@ -2445,16 +2467,13 @@ impl RutargetApp {
     fn render_status_bar(&self) -> StatusBar {
         let total: u64 = self.rows.iter().map(|r| r.info.target_size).sum();
         let selected_count = self.rows.iter().filter(|r| r.selected).count();
-        let status_icon = if self.scanning {
-            IconName::LoaderCircle
-        } else {
-            IconName::Info
-        };
+        // 扫描动画由工具栏的 Spinner 与顶部呼吸线承担；状态栏这里只用静态信息图标，
+        // 避免 LoaderCircle 静态字形看起来像“卡住不动的动画”，也与工具栏“正在扫描…”重复。
         StatusBar::new()
             .left(vec![
                 StatusBarItem::new(self.status.clone())
                     .id("status")
-                    .icon(status_icon)
+                    .icon(IconName::Info)
                     .muted(true),
             ])
             .right(vec![
@@ -2562,5 +2581,30 @@ mod tests {
         assert_eq!(SortMode::parse(Some("size:desc")), (SortMode::Size, true));
         assert_eq!(SortMode::Path.key(true), "path:desc");
         assert_eq!(SortMode::Name.key(false), "name:asc");
+    }
+
+    #[test]
+    fn split_roots_dedups_equivalent_paths() {
+        #[cfg(windows)]
+        {
+            let roots = split_roots("E:/code;E:\\code;D:/x");
+            assert_eq!(roots.len(), 2);
+            assert_eq!(roots[0], PathBuf::from("E:/code"));
+        }
+        #[cfg(not(windows))]
+        {
+            let roots = split_roots("/code;/code;/x");
+            assert_eq!(roots.len(), 2);
+        }
+    }
+
+    #[test]
+    fn root_index_matches_normalized_case() {
+        #[cfg(windows)]
+        {
+            let roots = vec![PathBuf::from("E:/Code")];
+            assert_eq!(root_index_of(&roots, Path::new("E:\\code\\App")), Some(0));
+            assert_eq!(root_index_of(&roots, Path::new("D:/other")), None);
+        }
     }
 }

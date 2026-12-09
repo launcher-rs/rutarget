@@ -63,12 +63,15 @@ pub fn detect_in_use(project_path: &Path) -> Vec<PathBuf> {
     if cfg!(not(windows)) {
         return Vec::new();
     }
-    let target = targetdir::resolve(project_path);
-    if !target.is_dir() {
-        return Vec::new();
-    }
     let mut candidates = Vec::new();
-    collect_executables(&target, &mut candidates, 0);
+    for target in targetdir::all(project_path) {
+        if target.is_dir() {
+            collect_executables(&target, &mut candidates, 0);
+        }
+        if candidates.len() >= MAX_EXE_CHECK {
+            break;
+        }
+    }
     candidates.into_iter().filter(|p| is_locked(p)).collect()
 }
 

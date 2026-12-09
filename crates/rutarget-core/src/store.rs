@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::fsutil::{normalize_separators, project_key};
 use crate::model::{HistoryEntry, ProjectInfo};
 use crate::{Error, Result};
 
@@ -105,7 +106,10 @@ impl Store {
         let mut db = self.db.clone();
         let mut tx = db.transaction().await?;
         for info in infos {
-            let path = info.path.to_string_lossy().into_owned();
+            // 统一分隔符后再 upsert，避免同一路径的 `/` 与 `\` 写法各占一行
+            let path = normalize_separators(&info.path)
+                .to_string_lossy()
+                .into_owned();
             let last_build = info.last_build.map(to_unix);
             let project = Project::upsert_by_path(path)
                 .name(info.name.clone())
@@ -161,19 +165,29 @@ impl Store {
                 latest.insert(stat.project_id, stat);
             }
         }
-        let mut snaps: Vec<ProjectSnapshot> = projects
-            .iter()
-            .filter_map(|p| {
-                let stat = latest.get(&p.id)?;
-                Some(ProjectSnapshot {
-                    name: p.name.clone(),
-                    path: PathBuf::from(&p.path),
-                    size: stat.size.max(0) as u64,
-                    time: from_unix(stat.time),
-                    last_build: p.last_build.map(from_unix),
-                })
-            })
-            .collect();
+        // 旧版本可能把 `E:/x` 与 `E:\x` 记成两个项目，读取时按规范化 key 去重，
+        // 只保留快照时间最新的一条，界面就不会显示重复项目。
+        let mut by_key: HashMap<String, ProjectSnapshot> = HashMap::new();
+        for p in &projects {
+            let Some(stat) = latest.get(&p.id) else {
+                continue;
+            };
+            let snap = ProjectSnapshot {
+                name: p.name.clone(),
+                path: PathBuf::from(&p.path),
+                size: stat.size.max(0) as u64,
+                time: from_unix(stat.time),
+                last_build: p.last_build.map(from_unix),
+            };
+            let key = project_key(&snap.path);
+            if by_key
+                .get(&key)
+                .is_none_or(|cur| snap.time > cur.time)
+            {
+                by_key.insert(key, snap);
+            }
+        }
+        let mut snaps: Vec<ProjectSnapshot> = by_key.into_values().collect();
         snaps.sort_by_key(|s| std::cmp::Reverse(s.size));
         Ok(snaps)
     }
@@ -181,22 +195,25 @@ impl Store {
     /// 读取项目历史（按时间倒序，limit 为条数）
     pub async fn history(&self, path: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
         let mut db = self.db.clone();
-        let path_str = path.to_string_lossy().into_owned();
-        let Some(project) = Project::filter_by_path(path_str.as_str())
-            .first()
+        // 同一项目的历史可能被旧版本拆到多条 project 记录里，按规范化 key 合并
+        let key = project_key(path);
+        let projects = Project::all().exec(&mut db).await?;
+        let ids: Vec<i64> = projects
+            .iter()
+            .filter(|p| project_key(Path::new(&p.path)) == key)
+            .map(|p| p.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stats: Vec<_> = TargetStat::all()
             .exec(&mut db)
             .await?
-        else {
-            return Ok(Vec::new());
-        };
-        let stats = TargetStat::filter_by_project_id(project.id)
-            .order_by((
-                TargetStat::fields().time().desc(),
-                TargetStat::fields().id().desc(),
-            ))
-            .limit(limit)
-            .exec(&mut db)
-            .await?;
+            .into_iter()
+            .filter(|s| ids.contains(&s.project_id))
+            .collect();
+        stats.sort_by_key(|s| std::cmp::Reverse((s.time, s.id)));
+        stats.truncate(limit);
         Ok(stats.iter().map(to_entry).collect())
     }
 
@@ -332,6 +349,7 @@ mod tests {
             name: "demo".to_string(),
             path: PathBuf::from("/tmp/demo"),
             target_dir: None,
+            target_dirs: Vec::new(),
             target_size: 1024,
             breakdown: Some(TargetBreakdown {
                 total: 1024,
@@ -379,6 +397,64 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// 旧版本可能把同一路径的 `/` 与 `\` 写法各存一条项目记录
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_duplicate_paths_are_deduped() {
+        let db = temp_db("legacy-duplicate");
+        let store = Store::open(&db.0).await.unwrap();
+        let mut conn = store.db.clone();
+        let old = toasty::create!(Project {
+            path: "E:/code/demo".to_string(),
+            name: "demo".to_string(),
+            last_scan: 100,
+            last_build: None,
+        })
+        .exec(&mut conn)
+        .await
+        .unwrap();
+        let new = toasty::create!(Project {
+            path: "E:\\code\\demo".to_string(),
+            name: "demo".to_string(),
+            last_scan: 200,
+            last_build: None,
+        })
+        .exec(&mut conn)
+        .await
+        .unwrap();
+        toasty::create!(TargetStat {
+            project_id: old.id,
+            size: 1000,
+            debug_size: 1000,
+            release_size: 0,
+            incremental_size: 0,
+            time: 100,
+        })
+        .exec(&mut conn)
+        .await
+        .unwrap();
+        toasty::create!(TargetStat {
+            project_id: new.id,
+            size: 2000,
+            debug_size: 2000,
+            release_size: 0,
+            incremental_size: 0,
+            time: 200,
+        })
+        .exec(&mut conn)
+        .await
+        .unwrap();
+
+        let snaps = store.latest_snapshots().await.unwrap();
+        assert_eq!(snaps.len(), 1, "同一项目的两种路径写法应合并为一条");
+        assert_eq!(snaps[0].size, 2000, "应保留时间最新的快照");
+
+        let history = store.history(Path::new("E:/code/demo"), 10).await.unwrap();
+        assert_eq!(history.len(), 2, "历史应合并两条项目记录的数据");
+        assert_eq!(history[0].size, 2000);
+        assert_eq!(history[1].size, 1000);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -11,6 +11,7 @@ use std::time::Duration;
 use walkdir::WalkDir;
 
 use rutarget_analyzer::TargetAnalyzer;
+use rutarget_core::fsutil::project_key;
 use rutarget_core::parallel;
 use rutarget_core::targetdir;
 use rutarget_core::{CancelToken, ProjectInfo};
@@ -84,7 +85,8 @@ impl Scanner {
                 break;
             }
             for dir in self.find_projects_with_cancel(root, cancel) {
-                if seen.insert(dir.clone()) {
+                // 规范化 key 去重：Windows 下 `/` 与 `\`、大小写差异都视为同一项目
+                if seen.insert(project_key(&dir)) {
                     dirs.push(dir);
                 }
             }
@@ -168,7 +170,7 @@ fn is_skipped(entry: &walkdir::DirEntry) -> bool {
 
 /// 过滤 workspace 成员：无自有 target 目录且祖先也是项目目录的不单独列出
 fn filter_workspace_members(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
-    let set: HashSet<PathBuf> = dirs.iter().cloned().collect();
+    let set: HashSet<String> = dirs.iter().map(|d| project_key(d)).collect();
     dirs.into_iter()
         .filter(|d| {
             // 自定义 target-dir（.cargo 配置）也算自有产物目录
@@ -177,7 +179,7 @@ fn filter_workspace_members(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
             }
             let mut ancestor = d.parent();
             while let Some(dir) = ancestor {
-                if set.contains(dir) {
+                if set.contains(&project_key(dir)) {
                     return false;
                 }
                 ancestor = dir.parent();
@@ -241,6 +243,26 @@ mod tests {
         assert_eq!(infos[0].name, "big");
         assert_eq!(infos[0].target_size, 100);
         assert_eq!(infos[1].name, "small");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 同一根目录以 `/` 与 `\` 两种写法传入时不应扫描出两份项目
+    #[cfg(windows)]
+    #[test]
+    fn scan_roots_dedups_equivalent_paths() {
+        let root =
+            std::env::temp_dir().join(format!("rutarget-scan-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("demo");
+        fs::create_dir_all(project.join("target/debug/deps")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(project.join("target/debug/deps/f.bin"), vec![0u8; 32]).unwrap();
+
+        let slash = PathBuf::from(root.to_string_lossy().replace('\\', "/"));
+        let infos = Scanner::new().scan_roots(&[root.clone(), slash]);
+        assert_eq!(infos.len(), 1, "等价路径写法应只保留一个项目");
+        assert_eq!(infos[0].name, "demo");
 
         let _ = fs::remove_dir_all(&root);
     }

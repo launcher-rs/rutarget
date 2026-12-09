@@ -17,6 +17,36 @@ const WORKERS_PER_WALK: usize = 2;
 /// 每处理这么多个目录让出一次时间片
 const YIELD_EVERY: usize = 24;
 
+/// 统一路径分隔符：Windows 下把 `/` 变成 `\`，其他平台保持原样。
+///
+/// WalkDir 保留根目录的写法，历史库因此可能同时存下 `E:/x` 与 `E:\x`，
+/// 界面就会把同一个项目显示两次。
+pub fn normalize_separators(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// 项目去重 key：Windows 下同时忽略分隔符差异与大小写。
+///
+/// Rust 的 `PathBuf` 相等性在 Windows 上忽略 `/` 与 `\`，但仍然区分大小写；
+/// 去重 key 再忽略大小写，避免历史库和扫描结果出现重复项目。
+pub fn project_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().replace('\\', "/").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 /// 递归统计目录大小（字节），跳过符号链接。
 pub fn directory_size(path: &Path) -> u64 {
     let mut latest = None;
@@ -255,5 +285,21 @@ mod tests {
         assert!(none.is_none());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn project_key_normalizes_windows_paths() {
+        let slash = Path::new("E:/code/App");
+        let backslash = Path::new("E:\\code\\App");
+        let lower = Path::new("e:/code/app");
+        if cfg!(windows) {
+            assert_eq!(project_key(slash), project_key(backslash));
+            assert_eq!(project_key(slash), project_key(lower));
+            assert_eq!(normalize_separators(slash), PathBuf::from("E:\\code\\App"));
+        } else {
+            assert_eq!(project_key(slash), slash.to_string_lossy());
+            assert_eq!(project_key(backslash), backslash.to_string_lossy());
+            assert_eq!(normalize_separators(slash), slash);
+        }
     }
 }
