@@ -1,6 +1,9 @@
+// Release 构建隐藏控制台窗口；Debug 保留命令行输出便于排查问题
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! rutarget GUI 入口。
 //!
-//! 热更新开发：`rgpui dev serve --bin rutarget-gui --profile rgpui-hot --features hot-reload`
+//! 热更新开发：`rgpui dev serve --bin rutarget --profile rgpui-hot --features hot-reload`
 //! （预检要求：workspace 有 `rgpui-hot` profile（inherits = "dev"）、
 //! 本 crate 的 `hot-reload` feature 转发 `rgpui/hot-reload`、bin 导出 `main`）。
 

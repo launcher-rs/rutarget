@@ -1,5 +1,5 @@
 [package]
-name = "rutarget-gui"
+name = "rutarget"
 version.workspace = true
 edition.workspace = true
 description = "rutarget 图形界面（rgpui 1.9.0，支持热更新）"

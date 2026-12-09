@@ -19,7 +19,7 @@ Rust `target` 目录管理器。扫描磁盘上的 Rust 项目，统计 `target`
 | `rutarget-analyzer` | `target` 目录按 profile 的空间分解 |
 | `rutarget-cleaner` | 分级安全清理 |
 | `rutarget-cli` | 命令行入口（`list` / `scan` / `clean` / `history`） |
-| `rutarget-gui` | GPUI 桌面界面 |
+| `rutarget` | GPUI 桌面界面（可执行文件名 `rutarget`） |
 
 ## 依赖
 
@@ -37,8 +37,8 @@ Rust `target` 目录管理器。扫描磁盘上的 Rust 项目，统计 `target`
 
 ```bash
 # 图形界面
-cargo build -p rutarget-gui
-cargo run -p rutarget-gui
+cargo build -p rutarget
+cargo run -p rutarget
 
 # 命令行
 cargo build -p rutarget-cli

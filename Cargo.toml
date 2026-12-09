@@ -6,7 +6,7 @@ members = [
     "crates/rutarget-analyzer",
     "crates/rutarget-cleaner",
     "crates/rutarget-cli",
-    "crates/rutarget-gui",
+    "crates/rutarget",
 ]
 
 [workspace.package]
@@ -35,3 +35,15 @@ rutarget-cleaner = { path = "crates/rutarget-cleaner" }
 # 热更新开发 profile（rgpui dev serve 预检要求 inherits = "dev"）
 [profile.rgpui-hot]
 inherits = "dev"
+
+# 发布构建：优先运行时性能与体积，保留 unwind（rgpui 消息循环依赖 catch_unwind）
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+incremental = false
+debug = false
+debug-assertions = false
+overflow-checks = false
+

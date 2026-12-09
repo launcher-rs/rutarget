@@ -5755,7 +5755,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-ios"
-version = "1.9.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -6197,6 +6197,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rutarget"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "rgpui",
+ "rgpui-platform",
+ "rutarget-cleaner",
+ "rutarget-core",
+ "rutarget-scanner",
+]
+
+[[package]]
 name = "rutarget-analyzer"
 version = "0.1.0"
 dependencies = [
@@ -6231,18 +6243,6 @@ dependencies = [
  "toasty",
  "toasty-driver-turso",
  "tokio",
-]
-
-[[package]]
-name = "rutarget-gui"
-version = "0.1.0"
-dependencies = [
- "embed-resource",
- "rgpui",
- "rgpui-platform",
- "rutarget-cleaner",
- "rutarget-core",
- "rutarget-scanner",
 ]
 
 [[package]]
