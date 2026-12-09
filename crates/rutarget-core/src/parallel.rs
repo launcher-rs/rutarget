@@ -20,12 +20,17 @@ where
     F: Fn(&T) -> R + Sync,
 {
     map_cancellable(items, f, &CancelToken::default())
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// 可取消的并行映射：每个条目处理前检查令牌，已取消则跳过剩余条目。
 ///
-/// 返回的向量只含取消前已完成的条目（顺序与输入一致）；已被取消时项数可能少于输入。
-pub fn map_cancellable<T, R, F>(items: &[T], f: F, cancel: &CancelToken) -> Vec<R>
+/// 返回的向量**长度始终等于 `items.len()`**，未完成的位置为 `None`。
+/// 这样调用方可以安全地用索引把结果与输入一一配对（例如 analyzer 把
+/// 分解结果配回条目元数据），不会因取消导致结果错位。
+pub fn map_cancellable<T, R, F>(items: &[T], f: F, cancel: &CancelToken) -> Vec<Option<R>>
 where
     T: Sync,
     R: Send,
@@ -34,9 +39,9 @@ where
     let threads = MAX_THREADS;
     if items.len() <= 1 || threads <= 1 {
         if cancel.is_cancelled() {
-            return Vec::new();
+            return (0..items.len()).map(|_| None).collect();
         }
-        return items.iter().map(&f).collect();
+        return items.iter().map(&f).map(Some).collect();
     }
     let threads = threads.min(items.len());
     let next = AtomicUsize::new(0);
@@ -66,13 +71,18 @@ where
         }
     });
 
-    // 锁中毒只可能是某个任务 panic；此时仍取回已完成结果，剩余条目缺省丢弃
+    // 锁中毒只可能是某个任务 panic；此时仍取回已完成结果，其余位置保持 None
     let mut results = match results.into_inner() {
         Ok(results) => results,
         Err(poisoned) => poisoned.into_inner(),
     };
-    results.sort_by_key(|(i, _)| *i);
-    results.into_iter().map(|(_, value)| value).collect()
+    let mut out: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    for (i, value) in results.drain(..) {
+        if i < out.len() {
+            out[i] = Some(value);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -91,5 +101,21 @@ mod tests {
         let empty: Vec<u32> = Vec::new();
         assert!(map(&empty, |x| *x).is_empty());
         assert_eq!(map(&[7u32], |x| *x + 1), vec![8]);
+    }
+
+    #[test]
+    fn cancellable_result_always_aligned_with_input() {
+        let items: Vec<u64> = (0..100).collect();
+        let token = CancelToken::new();
+        let out = map_cancellable(&items, |x| x * 2, &token);
+        assert_eq!(out.len(), items.len());
+        assert!(out.iter().all(|v| v.is_some()));
+        assert_eq!(out[42], Some(84));
+
+        // 预先取消：长度依然对齐，全部位置为 None，不会缩短向量
+        token.cancel();
+        let out = map_cancellable(&items, |x| x * 2, &token);
+        assert_eq!(out.len(), items.len());
+        assert!(out.iter().all(|v| v.is_none()));
     }
 }

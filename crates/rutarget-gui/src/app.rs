@@ -17,7 +17,7 @@ use rgpui::{
     uniform_list,
 };
 
-use rutarget_cleaner::{CleanLevel, clean};
+use rutarget_cleaner::{CleanLevel, clean_detailed, detect_in_use};
 use rutarget_core::format::{format_date, format_relative_time, format_size};
 use rutarget_core::{CancelToken, HistoryEntry, ProjectInfo, Store};
 use rutarget_scanner::Scanner;
@@ -82,6 +82,102 @@ fn root_index_of(roots: &[PathBuf], path: &Path) -> Option<usize> {
         .map(|(ix, _)| ix)
 }
 
+/// 把清理失败诊断汇总成状态栏文案（按类别给出可操作建议）
+fn format_clean_failures(failures: &[rutarget_cleaner::CleanFailure]) -> String {
+    if failures.is_empty() {
+        return String::new();
+    }
+    // 去重同类建议，避免多个文件占用时重复刷屏
+    let mut kinds = Vec::new();
+    for failure in failures {
+        if !kinds.contains(&failure.kind) {
+            kinds.push(failure.kind);
+        }
+    }
+    let mut parts: Vec<String> = kinds
+        .iter()
+        .map(|kind| {
+            let label = match kind {
+                rutarget_cleaner::FailureKind::InUse => "文件被占用",
+                rutarget_cleaner::FailureKind::Corrupt => "文件系统损坏",
+                rutarget_cleaner::FailureKind::Other => "其他错误",
+            };
+            format!("{label}：{}", kind.advice())
+        })
+        .collect();
+    // 附加上首个失败文件的路径，便于用户定位
+    if let Some(first) = failures.first() {
+        parts.push(format!(
+            "例如 {}",
+            first
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| first.path.display().to_string())
+        ));
+    }
+    format!(" ⚠ {} 项无法删除（{}）", failures.len(), parts.join(" "))
+}
+
+/// 检测待清理项目是否有正在运行的程序占用，生成对话框提醒文案
+fn busy_note(paths: &[PathBuf]) -> String {
+    let mut busy_files = Vec::new();
+    for path in paths {
+        busy_files.extend(detect_in_use(path));
+    }
+    if busy_files.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = busy_files
+        .iter()
+        .take(3)
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect();
+    let more = if busy_files.len() > 3 {
+        format!(" 等 {} 个文件", busy_files.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "\n\n⚠ 检测到 {} 个构建产物正被占用（{}{}），可能有程序正在运行。建议先关闭相关程序，否则这些文件可能无法删除。",
+        busy_files.len(),
+        names.join("、"),
+        more
+    )
+}
+
+/// 从弱引用读取指定行的项目路径并检测占用
+fn busy_note_for_rows(this: &WeakEntity<RutargetApp>, rows: &[usize], cx: &App) -> String {
+    let Some(entity) = this.upgrade() else {
+        return String::new();
+    };
+    let app = entity.read(cx);
+    let paths: Vec<PathBuf> = rows
+        .iter()
+        .filter_map(|&ix| app.rows.get(ix).map(|row| row.info.path.clone()))
+        .collect();
+    busy_note(&paths)
+}
+
+/// 从弱引用读取所有勾选行的路径并检测占用
+fn busy_note_for_selected(this: &WeakEntity<RutargetApp>, cx: &App) -> String {
+    let Some(entity) = this.upgrade() else {
+        return String::new();
+    };
+    let app = entity.read(cx);
+    let paths: Vec<PathBuf> = app
+        .rows
+        .iter()
+        .filter(|row| row.selected)
+        .map(|row| row.info.path.clone())
+        .collect();
+    busy_note(&paths)
+}
+
 /// 弹出清理确认对话框（详情面板与右键菜单共用）
 fn open_clean_dialog(
     this: WeakEntity<RutargetApp>,
@@ -92,8 +188,10 @@ fn open_clean_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
+    // 清理前检测是否有程序正在运行占用构建产物，给出醒目提醒
+    let busy_note = busy_note_for_rows(&this, &[ix], cx);
     let desc = SharedString::from(format!(
-        "将删除 {name} 的{}。不会影响源码，下次构建自动重建。",
+        "将删除 {name} 的{}。不会影响源码，下次构建自动重建。{busy_note}",
         level.label()
     ));
     window.open_alert_dialog(cx, move |alert, _, _| {
@@ -129,8 +227,10 @@ fn open_batch_clean_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
+    // 批量清理前检测勾选项目中是否有正在运行的程序占用
+    let note = busy_note_for_selected(&this, cx);
     let desc = SharedString::from(format!(
-        "将清理 {count} 个项目的{}。不会影响源码，下次构建自动重建。",
+        "将清理 {count} 个项目的{}。不会影响源码，下次构建自动重建。{note}",
         level.label()
     ));
     window.open_alert_dialog(cx, move |alert, _, _| {
@@ -451,6 +551,8 @@ pub fn init(cx: &mut App) {
 
 impl RutargetApp {
     /// 创建根视图：恢复上次扫描根目录并自动扫描
+    // 构造参数即启动时要恢复的全部配置，打包成 struct 只会多一层间接，收益有限
+    #[allow(clippy::too_many_arguments)]
     fn new(
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -536,7 +638,8 @@ impl RutargetApp {
     fn apply_roots(&mut self, roots: &[PathBuf], _window: &mut Window, cx: &mut Context<Self>) {
         self.roots = roots.to_vec();
         // 当前页签指向被移除的文件夹时回到「项目列表」
-        if self.tab > 0 && self.tab - 1 >= self.roots.len() {
+        // tab>=1 表示文件夹页签（索引 tab-1），越界条件等价于 tab > roots.len()
+        if self.tab > self.roots.len() {
             self.tab = 0;
         }
         self.remember_roots(roots);
@@ -739,7 +842,9 @@ impl RutargetApp {
         let missing_count = missing.len();
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             let results = cx
-                .background_spawn(async move { Scanner::new().scan_roots_with_cancel(&roots, &cancel) })
+                .background_spawn(
+                    async move { Scanner::new().scan_roots_with_cancel(&roots, &cancel) },
+                )
                 .await;
             this.update(cx, |this, cx| {
                 // 旧轮次的迟到回调：完全忽略，避免覆盖新一轮列表/状态
@@ -941,7 +1046,7 @@ impl RutargetApp {
         self.clean_task = Some(cx.spawn(async move |this, cx| {
             let (result, infos) = cx
                 .background_spawn(async move {
-                    let result = clean(&path, level);
+                    let result = clean_detailed(&path, level);
                     let infos = Scanner::new().scan_projects(&[path]);
                     (result, infos)
                 })
@@ -949,12 +1054,16 @@ impl RutargetApp {
             this.update(cx, |this, cx| {
                 let total: u64 = this.rows.iter().map(|r| r.info.target_size).sum();
                 this.status = match result {
-                    Ok(freed) => format!(
-                        "已释放 {}（{}），target 合计 {}",
-                        format_size(freed),
-                        level.label(),
-                        format_size(total)
-                    ),
+                    Ok(outcome) => {
+                        let mut text = format!(
+                            "已释放 {}（{}），target 合计 {}",
+                            format_size(outcome.freed),
+                            level.label(),
+                            format_size(total)
+                        );
+                        text.push_str(&format_clean_failures(&outcome.failures));
+                        text
+                    }
                     Err(err) => format!("清理失败: {err}"),
                 }
                 .into();
@@ -980,26 +1089,31 @@ impl RutargetApp {
         self.status = format!("正在清理 {} 个项目的{} ...", targets.len(), level.label()).into();
         cx.notify();
         self.clean_task = Some(cx.spawn(async move |this, cx| {
-            let (freed, infos) = cx
+            let (freed, failures, infos) = cx
                 .background_spawn(async move {
                     let mut freed = 0u64;
+                    let mut failures = Vec::new();
                     for path in &targets {
-                        match clean(path, level) {
-                            Ok(f) => freed += f,
+                        match clean_detailed(path, level) {
+                            Ok(outcome) => {
+                                freed += outcome.freed;
+                                failures.extend(outcome.failures);
+                            }
                             Err(err) => eprintln!("清理 {} 失败: {err}", path.display()),
                         }
                     }
                     let infos = Scanner::new().scan_projects(&targets);
-                    (freed, infos)
+                    (freed, failures, infos)
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.status = format!(
+                let mut text = format!(
                     "批量清理完成，已释放 {}（{}）",
                     format_size(freed),
                     level.label()
-                )
-                .into();
+                );
+                text.push_str(&format_clean_failures(&failures));
+                this.status = text.into();
                 this.apply_infos(infos, cx);
             })
             .ok();
@@ -2441,7 +2555,10 @@ mod tests {
     fn sort_setting_roundtrip_and_legacy_defaults() {
         assert_eq!(SortMode::parse(None), (SortMode::Size, true));
         assert_eq!(SortMode::parse(Some("name")), (SortMode::Name, false));
-        assert_eq!(SortMode::parse(Some("last:asc")), (SortMode::LastBuild, false));
+        assert_eq!(
+            SortMode::parse(Some("last:asc")),
+            (SortMode::LastBuild, false)
+        );
         assert_eq!(SortMode::parse(Some("size:desc")), (SortMode::Size, true));
         assert_eq!(SortMode::Path.key(true), "path:desc");
         assert_eq!(SortMode::Name.key(false), "name:asc");

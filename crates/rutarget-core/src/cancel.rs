@@ -2,8 +2,8 @@
 //!
 //! 与直接丢弃任务不同，令牌能真正中止目录遍历，避免停止扫描后磁盘 I/O 仍在继续。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 扫描取消令牌（可克隆，跨线程共享同一状态）
 #[derive(Clone, Default)]

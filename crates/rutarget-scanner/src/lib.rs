@@ -114,6 +114,9 @@ impl Scanner {
             cancel,
         )
         .into_iter()
+        // 外层 flatten 去掉 map_cancellable 的 None（未完成项），
+        // 内层 flatten 去掉 scan().ok() 的 None（扫描失败项）
+        .flatten()
         .flatten()
         .collect();
         infos.sort_by_key(|info| std::cmp::Reverse(info.target_size));
@@ -136,7 +139,7 @@ impl Scanner {
             .filter_entry(|e| {
                 let n = visited.get() + 1;
                 visited.set(n);
-                if n % 200 == 0 {
+                if n.is_multiple_of(200) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 !is_skipped(e)

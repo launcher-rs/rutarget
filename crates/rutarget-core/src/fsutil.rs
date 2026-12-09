@@ -203,13 +203,15 @@ fn worker(shared: &Shared, cancel: &CancelToken) -> (u64, Option<SystemTime>) {
 
         // 周期性让出时间片：机械硬盘上避免元数据请求长时间占满磁盘队列
         processed += 1;
-        if processed % YIELD_EVERY == 0 {
+        if processed.is_multiple_of(YIELD_EVERY) {
             std::thread::sleep(Duration::from_millis(1));
         }
 
         // 本目录完成（-1），子目录入队（+len）
+        // 注意：另一个 worker 可能在取消时把 pending 清零，这里必须用
+        // saturating_sub 防止 usize 下溢（debug 版 panic / release 版回绕成天文数字）。
         let mut q = lock(&shared.queue);
-        q.pending = q.pending - 1 + subdirs.len();
+        q.pending = q.pending.saturating_sub(1) + subdirs.len();
         q.dirs.extend(subdirs);
         drop(q);
         shared.ready.notify_all();
