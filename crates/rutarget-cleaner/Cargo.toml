@@ -1,0 +1,8 @@
+[package]
+name = "rutarget-cleaner"
+version.workspace = true
+edition.workspace = true
+description = "rutarget 清理器：target 空间安全清理"
+
+[dependencies]
+rutarget-core.workspace = true

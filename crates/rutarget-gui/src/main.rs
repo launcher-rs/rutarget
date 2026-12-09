@@ -1,0 +1,18 @@
+//! rutarget GUI 入口。
+//!
+//! 热更新开发：`rgpui dev serve --bin rutarget-gui --profile rgpui-hot --features hot-reload`
+//! （预检要求：workspace 有 `rgpui-hot` profile（inherits = "dev"）、
+//! 本 crate 的 `hot-reload` feature 转发 `rgpui/hot-reload`、bin 导出 `main`）。
+
+mod app;
+
+use rgpui::App;
+use rgpui_platform::application;
+
+fn main() {
+    application().run(|cx: &mut App| {
+        // 热更新连接（未开 hot-reload feature 时为空实现）
+        rgpui::hot_reload::connect();
+        app::init(cx);
+    });
+}

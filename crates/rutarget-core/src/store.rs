@@ -1,0 +1,399 @@
+//! 历史存储：toasty（异步 ORM）+ turso（SQLite 兼容引擎）保存项目扫描快照与设置。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::model::{HistoryEntry, ProjectInfo};
+use crate::{Error, Result};
+
+/// 项目最新快照（用于 `rutarget list` 与 GUI 列表）
+#[derive(Debug, Clone)]
+pub struct ProjectSnapshot {
+    /// 项目名
+    pub name: String,
+    /// 项目路径
+    pub path: PathBuf,
+    /// target 总大小（字节）
+    pub size: u64,
+    /// 快照记录时间
+    pub time: SystemTime,
+    /// 最后构建时间（可为空）
+    pub last_build: Option<SystemTime>,
+}
+
+/// 项目表：path 唯一（upsert 冲突目标）
+#[derive(Debug, toasty::Model)]
+#[table = "projects"]
+struct Project {
+    #[key]
+    #[auto]
+    id: i64,
+    /// 项目路径
+    #[unique]
+    path: String,
+    /// 项目名
+    name: String,
+    /// 最后一次扫描时间（Unix 秒）
+    last_scan: i64,
+    /// 最后构建时间（Unix 秒，NULL = 从未构建）
+    last_build: Option<i64>,
+}
+
+/// target 快照表：每次扫描追加一行
+#[derive(Debug, toasty::Model)]
+#[table = "target_stats"]
+struct TargetStat {
+    #[key]
+    #[auto]
+    id: i64,
+    /// 所属项目（projects.id）
+    #[index]
+    project_id: i64,
+    /// target 总大小（字节）
+    size: i64,
+    /// debug 系产物合计
+    debug_size: i64,
+    /// release 系产物合计
+    release_size: i64,
+    /// incremental 缓存合计
+    incremental_size: i64,
+    /// 记录时间（Unix 秒）
+    time: i64,
+}
+
+/// 设置表：键值对
+#[derive(Debug, toasty::Model)]
+#[table = "settings"]
+struct Setting {
+    #[key]
+    key: String,
+    value: String,
+}
+
+/// 历史存储：toasty + turso，全异步。
+///
+/// `Store` 是廉价克隆的连接池句柄，可在异步任务间共享。
+#[derive(Clone)]
+pub struct Store {
+    db: toasty::Db,
+}
+
+impl Store {
+    /// 打开默认位置数据库（平台数据目录 / rutarget / rutarget.db）
+    pub async fn open_default() -> Result<Store> {
+        let base =
+            dirs::data_dir().ok_or_else(|| Error::Message("无法定位用户数据目录".to_string()))?;
+        let dir = base.join("rutarget");
+        std::fs::create_dir_all(&dir)?;
+        Self::open(&dir.join("rutarget.db")).await
+    }
+
+    /// 打开指定路径数据库（不存在则创建，建表幂等）
+    pub async fn open(path: &Path) -> Result<Store> {
+        let mut db = toasty::Db::builder()
+            .models(toasty::models!(Project, TargetStat, Setting))
+            .build(toasty_driver_turso::Turso::file(path))
+            .await?;
+        init_schema(&mut db).await?;
+        Ok(Store { db })
+    }
+
+    /// 记录一次扫描结果（upsert 项目 + 追加快照，单事务）
+    pub async fn record_scan(&self, infos: &[ProjectInfo]) -> Result<()> {
+        let now = to_unix(SystemTime::now());
+        let mut db = self.db.clone();
+        let mut tx = db.transaction().await?;
+        for info in infos {
+            let path = info.path.to_string_lossy().into_owned();
+            let last_build = info.last_build.map(to_unix);
+            let project = Project::upsert_by_path(path)
+                .name(info.name.clone())
+                .last_scan(now)
+                .last_build(last_build)
+                .exec(&mut tx)
+                .await?;
+            let (debug, release, incremental) = match &info.breakdown {
+                Some(b) => (b.debug_size(), b.release_size(), b.incremental_size()),
+                None => (0, 0, 0),
+            };
+            // 与最新快照大小一致则不新增历史行，避免无意义的重复记录
+            let latest = TargetStat::filter_by_project_id(project.id)
+                .order_by(TargetStat::fields().id().desc())
+                .first()
+                .exec(&mut tx)
+                .await?;
+            if let Some(prev) = latest
+                && prev.size == info.target_size as i64
+                && prev.debug_size == debug as i64
+                && prev.release_size == release as i64
+                && prev.incremental_size == incremental as i64
+            {
+                continue;
+            }
+            toasty::create!(TargetStat {
+                project_id: project.id,
+                size: info.target_size as i64,
+                debug_size: debug as i64,
+                release_size: release as i64,
+                incremental_size: incremental as i64,
+                time: now,
+            })
+            .exec(&mut tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 读取全部项目的最新快照（按大小降序）
+    pub async fn latest_snapshots(&self) -> Result<Vec<ProjectSnapshot>> {
+        let mut db = self.db.clone();
+        let projects = Project::all().exec(&mut db).await?;
+        let stats = TargetStat::all().exec(&mut db).await?;
+        // 每个项目取 id 最大的一行（即最新快照）
+        let mut latest: HashMap<i64, &TargetStat> = HashMap::new();
+        for stat in &stats {
+            if latest
+                .get(&stat.project_id)
+                .is_none_or(|cur| stat.id > cur.id)
+            {
+                latest.insert(stat.project_id, stat);
+            }
+        }
+        let mut snaps: Vec<ProjectSnapshot> = projects
+            .iter()
+            .filter_map(|p| {
+                let stat = latest.get(&p.id)?;
+                Some(ProjectSnapshot {
+                    name: p.name.clone(),
+                    path: PathBuf::from(&p.path),
+                    size: stat.size.max(0) as u64,
+                    time: from_unix(stat.time),
+                    last_build: p.last_build.map(from_unix),
+                })
+            })
+            .collect();
+        snaps.sort_by_key(|s| std::cmp::Reverse(s.size));
+        Ok(snaps)
+    }
+
+    /// 读取项目历史（按时间倒序，limit 为条数）
+    pub async fn history(&self, path: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let mut db = self.db.clone();
+        let path_str = path.to_string_lossy().into_owned();
+        let Some(project) = Project::filter_by_path(path_str.as_str())
+            .first()
+            .exec(&mut db)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let stats = TargetStat::filter_by_project_id(project.id)
+            .order_by((
+                TargetStat::fields().time().desc(),
+                TargetStat::fields().id().desc(),
+            ))
+            .limit(limit)
+            .exec(&mut db)
+            .await?;
+        Ok(stats.iter().map(to_entry).collect())
+    }
+
+    /// 清除全部大小历史快照（保留项目登记，下次扫描重新开始记录）
+    pub async fn clear_history(&self) -> Result<()> {
+        let mut db = self.db.clone();
+        toasty::sql::statement("DELETE FROM target_stats")
+            .exec(&mut db)
+            .await?;
+        Ok(())
+    }
+
+    /// 读取设置项
+    pub async fn setting(&self, key: &str) -> Result<Option<String>> {
+        let mut db = self.db.clone();
+        let row = Setting::all()
+            .filter(Setting::fields().key().eq(key))
+            .first()
+            .exec(&mut db)
+            .await?;
+        Ok(row.map(|s| s.value))
+    }
+
+    /// 写入设置项
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let mut db = self.db.clone();
+        Setting::upsert_by_key(key)
+            .value(value)
+            .exec(&mut db)
+            .await?;
+        Ok(())
+    }
+}
+
+/// 建表（幂等；DDL 与旧版 rusqlite 历史库完全一致，旧数据可直接沿用）
+async fn init_schema(db: &mut toasty::Db) -> Result<()> {
+    const DDL: &[&str] = &[
+        "CREATE TABLE IF NOT EXISTS projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            last_scan INTEGER NOT NULL,
+            last_build INTEGER
+        )",
+        "CREATE TABLE IF NOT EXISTS target_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            debug_size INTEGER NOT NULL,
+            release_size INTEGER NOT NULL,
+            incremental_size INTEGER NOT NULL,
+            time INTEGER NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )",
+    ];
+    for &ddl in DDL {
+        toasty::sql::statement(ddl).exec(db).await?;
+    }
+    // 清理旧版无条件追加留下的连续重复快照（保留每段相同大小的首条）
+    toasty::sql::statement(
+        "DELETE FROM target_stats WHERE id IN (
+            SELECT id FROM (
+                SELECT id, size, debug_size, release_size, incremental_size,
+                    LAG(size) OVER (PARTITION BY project_id ORDER BY time, id) AS ps,
+                    LAG(debug_size) OVER (PARTITION BY project_id ORDER BY time, id) AS pd,
+                    LAG(release_size) OVER (PARTITION BY project_id ORDER BY time, id) AS pr,
+                    LAG(incremental_size) OVER (PARTITION BY project_id ORDER BY time, id) AS pi
+                FROM target_stats
+            ) WHERE ps IS NOT NULL
+                AND size = ps AND debug_size = pd
+                AND release_size = pr AND incremental_size = pi
+        )",
+    )
+    .exec(db)
+    .await?;
+    Ok(())
+}
+
+/// 快照行转历史条目
+fn to_entry(stat: &TargetStat) -> HistoryEntry {
+    HistoryEntry {
+        time: from_unix(stat.time),
+        size: stat.size.max(0) as u64,
+        debug_size: stat.debug_size.max(0) as u64,
+        release_size: stat.release_size.max(0) as u64,
+        incremental_size: stat.incremental_size.max(0) as u64,
+    }
+}
+
+/// SystemTime 转 Unix 秒
+fn to_unix(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Unix 秒转 SystemTime
+fn from_unix(secs: i64) -> SystemTime {
+    if secs <= 0 {
+        UNIX_EPOCH
+    } else {
+        UNIX_EPOCH + Duration::from_secs(secs as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TargetBreakdown;
+
+    /// 临时数据库路径（测试结束自删）
+    struct TempDb(PathBuf);
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    fn temp_db(name: &str) -> TempDb {
+        let path =
+            std::env::temp_dir().join(format!("rutarget-test-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        TempDb(path)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn record_and_read_history() {
+        let db = temp_db("history");
+        let store = Store::open(&db.0).await.unwrap();
+        let mut info = ProjectInfo {
+            name: "demo".to_string(),
+            path: PathBuf::from("/tmp/demo"),
+            target_dir: None,
+            target_size: 1024,
+            breakdown: Some(TargetBreakdown {
+                total: 1024,
+                profiles: vec![crate::ProfileBreakdown {
+                    name: "debug".to_string(),
+                    total: 1024,
+                    incremental: 256,
+                    ..Default::default()
+                }],
+                other: 0,
+            }),
+            last_build: None,
+        };
+        store
+            .record_scan(std::slice::from_ref(&info))
+            .await
+            .unwrap();
+        info.target_size = 2048;
+        store
+            .record_scan(std::slice::from_ref(&info))
+            .await
+            .unwrap();
+        // 大小未变化：不追加历史行
+        store
+            .record_scan(std::slice::from_ref(&info))
+            .await
+            .unwrap();
+
+        let history = store.history(Path::new("/tmp/demo"), 10).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].size, 2048);
+        assert_eq!(history[1].size, 1024);
+        assert_eq!(history[1].incremental_size, 256);
+
+        let snaps = store.latest_snapshots().await.unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].name, "demo");
+        assert_eq!(snaps[0].size, 2048);
+
+        store.clear_history().await.unwrap();
+        assert!(
+            store
+                .history(Path::new("/tmp/demo"), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setting_roundtrip() {
+        let db = temp_db("settings");
+        let store = Store::open(&db.0).await.unwrap();
+        assert_eq!(store.setting("scan_root").await.unwrap(), None);
+        store
+            .set_setting("scan_root", "D:\\Projects")
+            .await
+            .unwrap();
+        store.set_setting("scan_root", "/code").await.unwrap();
+        assert_eq!(
+            store.setting("scan_root").await.unwrap().as_deref(),
+            Some("/code")
+        );
+    }
+}

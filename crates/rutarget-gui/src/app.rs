@@ -1,0 +1,2449 @@
+//! rutarget 主界面：项目扫描列表、target 空间分解、安全清理。
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rgpui::components::status_bar::{StatusBar, StatusBarItem};
+use rgpui::theme::ScrollbarShow;
+use rgpui::title_bar::TitleBar;
+use rgpui::{
+    Anchor, Animation, AnimationExt, AnyElement, App, Bounds, Button, ButtonVariant,
+    ButtonVariants, Card, Checkbox, ClipboardItem, Context, ContextMenuExt, DialogButtonProps,
+    Disableable, Div, DropdownMenu, ExternalPaths, Icon, IconName, IntoElement, PathPromptOptions,
+    Point, PopupMenuItem, Render, Root, ScrollHandle, ScrollStrategy, ScrollableElement, Scrollbar,
+    ScrollbarAxis, SharedString, Spinner, Stateful, Task, UniformListScrollHandle, WeakEntity,
+    Window, WindowBounds, WindowExt, WindowOptions, div, hsla, prelude::*, px, rgb, size,
+    uniform_list,
+};
+
+use rutarget_cleaner::{CleanLevel, clean};
+use rutarget_core::format::{format_date, format_relative_time, format_size};
+use rutarget_core::{CancelToken, HistoryEntry, ProjectInfo, Store};
+use rutarget_scanner::Scanner;
+
+/// 详情面板展示的历史条数上限
+const HISTORY_LIMIT: usize = 6;
+
+/// 拆分根目录文本（支持 `;`、`；`、换行分隔，去重）
+fn split_roots(text: &str) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    text.split([';', '；', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
+}
+
+/// 路径过长时保留尾部（最有辨识度的目录名），开头用 `…` 省略。
+///
+/// 按显示宽度计数：ASCII 算 1 列，中日韩等宽字符算 2 列，避免中文路径被过度截断。
+fn shorten_path_tail(text: &str, max_cols: usize) -> String {
+    let col = |c: char| if c.is_ascii() { 1 } else { 2 };
+    let total: usize = text.chars().map(col).sum();
+    if total <= max_cols {
+        return text.to_string();
+    }
+    let mut out = String::from("…");
+    let mut used = 2usize; // 省略号占 2 列
+    let mut tail = Vec::new();
+    for c in text.chars().rev() {
+        let w = col(c);
+        if used + w > max_cols {
+            break;
+        }
+        used += w;
+        tail.push(c);
+    }
+    tail.reverse();
+    for c in tail {
+        out.push(c);
+    }
+    out
+}
+
+/// 根目录列表合并为 `;` 分隔的文本
+fn join_roots(roots: &[PathBuf]) -> String {
+    roots
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// 项目归属的根目录索引：取最长前缀匹配，不属于任何根返回 None
+fn root_index_of(roots: &[PathBuf], path: &Path) -> Option<usize> {
+    roots
+        .iter()
+        .enumerate()
+        .filter(|(_, root)| path.starts_with(root))
+        .max_by_key(|(_, root)| root.components().count())
+        .map(|(ix, _)| ix)
+}
+
+/// 弹出清理确认对话框（详情面板与右键菜单共用）
+fn open_clean_dialog(
+    this: WeakEntity<RutargetApp>,
+    name: SharedString,
+    ix: usize,
+    level: CleanLevel,
+    danger: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let desc = SharedString::from(format!(
+        "将删除 {name} 的{}。不会影响源码，下次构建自动重建。",
+        level.label()
+    ));
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let this = this.clone();
+        alert
+            .title(SharedString::from(format!("确认清理 {name}")))
+            .description(desc.clone())
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text("清理")
+                    .ok_variant(if danger {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Primary
+                    })
+                    .cancel_text("取消")
+                    .show_cancel(true),
+            )
+            .on_ok(move |_, _, cx| {
+                this.update(cx, |this, cx| this.start_clean(ix, level, cx))
+                    .ok();
+                true
+            })
+    });
+}
+
+/// 弹出批量清理确认对话框（工具栏与右键菜单共用）
+fn open_batch_clean_dialog(
+    this: WeakEntity<RutargetApp>,
+    count: usize,
+    level: CleanLevel,
+    danger: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let desc = SharedString::from(format!(
+        "将清理 {count} 个项目的{}。不会影响源码，下次构建自动重建。",
+        level.label()
+    ));
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let this = this.clone();
+        alert
+            .title(SharedString::from(format!("确认批量清理 {count} 个项目")))
+            .description(desc.clone())
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text("清理")
+                    .ok_variant(if danger {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Primary
+                    })
+                    .cancel_text("取消")
+                    .show_cancel(true),
+            )
+            .on_ok(move |_, _, cx| {
+                this.update(cx, |this, cx| this.start_clean_selected(level, cx))
+                    .ok();
+                true
+            })
+    });
+}
+
+/// 弹出清除扫描历史确认对话框
+fn open_clear_history_dialog(this: WeakEntity<RutargetApp>, window: &mut Window, cx: &mut App) {
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let this = this.clone();
+        alert
+            .title(SharedString::from("清除扫描历史"))
+            .description(SharedString::from(
+                "将删除所有项目的大小历史快照，项目列表与扫描结果不受影响。",
+            ))
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text("清除")
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text("取消")
+                    .show_cancel(true),
+            )
+            .on_ok(move |_, _, cx| {
+                this.update(cx, |this, cx| this.start_clear_history(cx))
+                    .ok();
+                true
+            })
+    });
+}
+
+/// 列表可选列（项目名称列始终显示）
+#[derive(Clone, Copy)]
+struct Columns {
+    /// 所在目录（项目父目录）
+    path: bool,
+    /// Target 大小
+    size: bool,
+    /// 最后构建时间
+    last_build: bool,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Self {
+            path: false,
+            size: true,
+            last_build: true,
+        }
+    }
+}
+
+impl Columns {
+    /// 从 setting "columns" 解析（未保存过时用默认列）
+    fn parse(text: Option<&str>) -> Self {
+        let Some(text) = text else {
+            return Self::default();
+        };
+        let mut columns = Self {
+            path: false,
+            size: false,
+            last_build: false,
+        };
+        for part in text.split(',') {
+            match part.trim() {
+                "path" => columns.path = true,
+                "size" => columns.size = true,
+                "last" => columns.last_build = true,
+                _ => {}
+            }
+        }
+        columns
+    }
+
+    /// 序列化为 setting "columns"
+    fn serialize(self) -> String {
+        let mut parts = Vec::new();
+        if self.path {
+            parts.push("path");
+        }
+        if self.size {
+            parts.push("size");
+        }
+        if self.last_build {
+            parts.push("last");
+        }
+        parts.join(",")
+    }
+}
+
+/// 项目列表排序方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    /// 按 target 大小（大到小）
+    Size,
+    /// 按项目名称（A→Z）
+    Name,
+    /// 按最后构建时间（新到旧）
+    LastBuild,
+    /// 按项目路径
+    Path,
+}
+
+impl SortMode {
+    /// 该列首次点击时的排序方向：数值/时间默认降序，文本默认升序
+    fn default_desc(self) -> bool {
+        matches!(self, SortMode::Size | SortMode::LastBuild)
+    }
+
+    /// 从 setting "sort" 解析（兼容旧版只有列名的格式）
+    fn parse(text: Option<&str>) -> (Self, bool) {
+        let (key, desc) = match text {
+            Some(text) => {
+                let mut parts = text.split(':');
+                (parts.next().unwrap_or(""), parts.next() == Some("desc"))
+            }
+            None => ("size", true),
+        };
+        let mode = match key {
+            "name" => SortMode::Name,
+            "last" => SortMode::LastBuild,
+            "path" => SortMode::Path,
+            _ => SortMode::Size,
+        };
+        (
+            mode,
+            if text.is_some_and(|t| t.contains(':')) {
+                desc
+            } else {
+                mode.default_desc()
+            },
+        )
+    }
+
+    /// 序列化为 setting "sort"
+    fn key(self, desc: bool) -> String {
+        let key = match self {
+            SortMode::Size => "size",
+            SortMode::Name => "name",
+            SortMode::LastBuild => "last",
+            SortMode::Path => "path",
+        };
+        if desc {
+            format!("{key}:desc")
+        } else {
+            format!("{key}:asc")
+        }
+    }
+}
+
+/// 项目行：扫描结果 + 勾选状态
+struct ProjectRow {
+    /// 扫描结果
+    info: ProjectInfo,
+    /// 是否勾选（批量清理）
+    selected: bool,
+}
+
+/// 页签拖拽载荷：`from` 为根目录索引
+struct TabDrag {
+    from: usize,
+}
+
+/// 页签拖拽时跟随鼠标的浮层
+struct TabDragPreview {
+    label: SharedString,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(0xeef4ff))
+            .border_1()
+            .border_color(rgb(0x2f6fed))
+            .text_sm()
+            .text_color(rgb(0x2f6fed))
+            .child(self.label.clone())
+    }
+}
+
+/// 应用根视图（热更新要求状态全部放在实体字段里）
+pub struct RutargetApp {
+    /// 当前参与扫描的根目录
+    roots: Vec<PathBuf>,
+    /// 已保存的扫描根目录（标题栏菜单里的候选列表，含未勾选项）
+    known_roots: Vec<PathBuf>,
+    /// 列表可选列
+    columns: Columns,
+    /// 项目列表排序方式
+    sort: SortMode,
+    /// 当前排序方向：true 降序，false 升序
+    sort_desc: bool,
+    /// 项目行
+    rows: Vec<ProjectRow>,
+    /// 当前页签：0 项目列表 / >=1 对应根目录（索引 = tab - 1）
+    tab: usize,
+    /// 详情面板展示的行号
+    detail_ix: Option<usize>,
+    /// 是否正在扫描
+    scanning: bool,
+    /// 扫描取消令牌：停止按钮触发，后台遍历检查后尽快退出
+    scan_cancel: CancelToken,
+    /// 扫描代次：丢弃上一轮扫描迟到的完成回调，避免覆盖新一轮结果
+    scan_generation: u64,
+    /// 扫描期间又加入了新根目录：当前扫描结束后自动补扫
+    scan_pending: bool,
+    /// 状态栏文案
+    status: SharedString,
+    /// 历史存储（未打开数据库时为 None）
+    store: Option<Store>,
+    /// 详情面板的大小历史缓存（异步加载，恒为当前选中项目）
+    history: Vec<HistoryEntry>,
+    /// 历史加载任务（持有防 drop 取消）
+    history_task: Option<Task<()>>,
+    /// 扫描任务（持有防 drop 取消）
+    scan_task: Option<Task<()>>,
+    /// 清理任务
+    clean_task: Option<Task<()>>,
+    /// 设置持久化任务（持有防 drop 取消）
+    settings_task: Option<Task<()>>,
+    /// 详情面板滚动句柄
+    detail_scroll: ScrollHandle,
+    /// 项目列表滚动句柄（用于绘制滚动条）
+    list_scroll: UniformListScrollHandle,
+    /// 页签栏横向滚动句柄（文件夹页签溢出时）
+    tab_scroll: ScrollHandle,
+    /// 详情分区折叠状态：空间分解 / 清理 / 大小历史
+    fold_breakdown: bool,
+    fold_clean: bool,
+    fold_history: bool,
+}
+
+/// 初始化应用：初始化 Tokio 运行时、打开数据库并创建主窗口
+pub fn init(cx: &mut App) {
+    if !rgpui::tokio::is_initialized(cx) {
+        rgpui::tokio::init(cx);
+    }
+    let handle = rgpui::tokio::Tokio::handle(cx);
+    let (store, last_root, known_text, columns_text, sort_text, snapshots) =
+        match handle.block_on(async {
+            let store = Store::open_default().await?;
+            let root = store.setting("scan_root").await?;
+            let known = store.setting("known_roots").await?;
+            let columns = store.setting("columns").await?;
+            let sort = store.setting("sort").await?;
+            // 先读出上次扫描结果，让窗口一打开就有内容（后台扫描完成后替换）
+            let snapshots = store.latest_snapshots().await.unwrap_or_default();
+            Ok::<_, rutarget_core::Error>((store, root, known, columns, sort, snapshots))
+        }) {
+            Ok((store, root, known, columns, sort, snapshots)) => {
+                (Some(store), root, known, columns, sort, snapshots)
+            }
+            Err(err) => {
+                eprintln!("打开历史数据库失败（历史记录不可用）: {err}");
+                (None, None, None, None, None, Vec::new())
+            }
+        };
+    let columns = Columns::parse(columns_text.as_deref());
+    let (sort, sort_desc) = SortMode::parse(sort_text.as_deref());
+    // 首次运行或旧版本升级：以当前扫描根目录作为已保存列表的起点
+    let mut known_roots = known_text.as_deref().map(split_roots).unwrap_or_default();
+    if known_roots.is_empty()
+        && let Some(root) = &last_root
+    {
+        known_roots = split_roots(root);
+    }
+    let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(760.0), px(480.0))),
+            // 自绘标题栏：标题栏拖拽、双击最大化、窗口控制按钮由 TitleBar 负责
+            ..TitleBar::window_options()
+        },
+        |window, cx| {
+            cx.new(|cx| {
+                RutargetApp::new(
+                    window,
+                    cx,
+                    store,
+                    last_root,
+                    known_roots,
+                    columns,
+                    sort,
+                    sort_desc,
+                    snapshots.clone(),
+                )
+            })
+        },
+    );
+    if let Err(err) = opened {
+        eprintln!("打开窗口失败: {err}");
+    }
+    cx.activate(true);
+}
+
+impl RutargetApp {
+    /// 创建根视图：恢复上次扫描根目录并自动扫描
+    fn new(
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        store: Option<Store>,
+        last_root: Option<String>,
+        known_roots: Vec<PathBuf>,
+        columns: Columns,
+        sort: SortMode,
+        sort_desc: bool,
+        snapshots: Vec<rutarget_core::ProjectSnapshot>,
+    ) -> Self {
+        let roots = last_root.as_deref().map(split_roots).unwrap_or_default();
+        // 上次扫描结果作为占位列表，只保留属于当前根目录的项目
+        let rows: Vec<ProjectRow> = snapshots
+            .into_iter()
+            .filter(|s| root_index_of(&roots, &s.path).is_some())
+            .map(|s| ProjectRow {
+                info: ProjectInfo {
+                    name: s.name,
+                    path: s.path.clone(),
+                    target_dir: (s.size > 0).then(|| s.path.join("target")),
+                    target_size: s.size,
+                    breakdown: None,
+                    last_build: s.last_build,
+                },
+                selected: false,
+            })
+            .collect();
+        let has_cached = !rows.is_empty();
+        let mut app = Self {
+            roots,
+            known_roots,
+            columns,
+            sort,
+            sort_desc,
+            rows,
+            tab: 0,
+            detail_ix: has_cached.then_some(0),
+            scanning: false,
+            scan_cancel: CancelToken::new(),
+            scan_generation: 0,
+            scan_pending: false,
+            status: "就绪".into(),
+            store,
+            history: Vec::new(),
+            history_task: None,
+            scan_task: None,
+            clean_task: None,
+            settings_task: None,
+            detail_scroll: ScrollHandle::new(),
+            list_scroll: UniformListScrollHandle::new(),
+            tab_scroll: ScrollHandle::new(),
+            fold_breakdown: false,
+            fold_clean: false,
+            fold_history: false,
+        };
+        if has_cached {
+            app.sort_rows();
+            app.refresh_history(cx);
+        }
+        // 恢复上次扫描根目录，直接开始扫描；有缓存时提示先显示的是上次结果
+        if !app.roots.is_empty() {
+            app.start_scan(cx);
+            if has_cached {
+                app.status = "正在扫描（先显示上次扫描结果）…".into();
+                cx.notify();
+            }
+        }
+        app
+    }
+
+    /// 当前参与扫描的根目录
+    fn root_paths(&self) -> Vec<PathBuf> {
+        self.roots.clone()
+    }
+
+    /// 项目归属的根目录索引（取最长前缀；不属于任何根返回 None）
+    fn root_of(&self, path: &Path) -> Option<usize> {
+        root_index_of(&self.roots, path)
+    }
+
+    /// 更新当前根目录列表，并记住新出现的目录
+    fn apply_roots(&mut self, roots: &[PathBuf], _window: &mut Window, cx: &mut Context<Self>) {
+        self.roots = roots.to_vec();
+        // 当前页签指向被移除的文件夹时回到「项目列表」
+        if self.tab > 0 && self.tab - 1 >= self.roots.len() {
+            self.tab = 0;
+        }
+        self.remember_roots(roots);
+        self.persist_known_roots(cx);
+        self.ensure_detail_visible(cx);
+        cx.notify();
+    }
+
+    /// 把根目录加入已保存列表（去重）
+    fn remember_roots(&mut self, roots: &[PathBuf]) {
+        for root in roots {
+            if !self.known_roots.contains(root) {
+                self.known_roots.push(root.clone());
+            }
+        }
+    }
+
+    /// 持久化已保存根目录列表
+    fn persist_known_roots(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let text = join_roots(&self.known_roots);
+        let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+            store.set_setting("known_roots", &text).await?;
+            Ok(())
+        });
+        self.settings_task = Some(cx.spawn(async move |_, _| {
+            if let Err(err) = task.await {
+                eprintln!("保存根目录列表失败: {err}");
+            }
+        }));
+    }
+
+    /// 把根目录勾选/取消勾选（子菜单点击），不自动扫描
+    fn toggle_root(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        let mut roots = self.root_paths();
+        let removed = match roots.iter().position(|p| p == path) {
+            Some(pos) => {
+                roots.remove(pos);
+                true
+            }
+            None => {
+                roots.push(path.to_path_buf());
+                false
+            }
+        };
+        self.apply_roots(&roots, window, cx);
+        self.status = if removed {
+            format!("已从扫描列表移除 {}，点击「扫描」生效", path.display())
+        } else {
+            format!("已加入扫描列表 {}，点击「扫描」生效", path.display())
+        }
+        .into();
+        cx.notify();
+    }
+
+    /// 清空扫描根目录（保留已保存列表）
+    fn clear_roots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_roots(&[], window, cx);
+        self.status = "已清空扫描根目录".into();
+        cx.notify();
+    }
+
+    /// 目录选择器选中的目录加入扫描列表并立即扫描
+    fn add_roots(&mut self, roots: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut all = self.root_paths();
+        let before = all.len();
+        for root in roots {
+            if !all.contains(&root) {
+                all.push(root);
+            }
+        }
+        let added = all.len() - before;
+        self.apply_roots(&all, window, cx);
+        if added == 0 {
+            self.status = "所选目录已在扫描列表中".into();
+            cx.notify();
+            return;
+        }
+        self.start_scan(cx);
+    }
+
+    /// 打开系统目录选择器，选中的目录加入扫描列表并立即扫描（菜单与工具栏共用）
+    fn pick_roots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(SharedString::from("选择要扫描的根目录")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(picked))) = receiver.await else {
+                return;
+            };
+            let roots: Vec<PathBuf> = picked.into_iter().map(|p| p.into_path()).collect();
+            this.update_in(cx, |this, window, cx| this.add_roots(roots, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// 切换可选列的显示状态并持久化
+    fn toggle_column(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        match key {
+            "path" => self.columns.path = !self.columns.path,
+            "size" => self.columns.size = !self.columns.size,
+            "last" => self.columns.last_build = !self.columns.last_build,
+            _ => {}
+        }
+        if let Some(store) = self.store.clone() {
+            let text = self.columns.serialize();
+            let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                store.set_setting("columns", &text).await?;
+                Ok(())
+            });
+            self.settings_task = Some(cx.spawn(async move |_, _| {
+                if let Err(err) = task.await {
+                    eprintln!("保存显示列失败: {err}");
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// 拖放文件夹到窗口：目录加入扫描列表并扫描（拖入文件时取其父目录）
+    fn add_dropped_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut roots = Vec::new();
+        for path in paths {
+            let dir = if path.is_dir() {
+                path
+            } else if let Some(parent) = path.parent() {
+                parent.to_path_buf()
+            } else {
+                continue;
+            };
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+        if roots.is_empty() {
+            self.status = "没有可扫描的目录".into();
+            cx.notify();
+            return;
+        }
+        self.add_roots(roots, window, cx);
+    }
+
+    /// 启动后台扫描：完成后刷新列表并写入历史
+    fn start_scan(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            // 扫描中新增根目录：记下，等本轮结束后补扫
+            self.scan_pending = true;
+            return;
+        }
+        let roots = self.root_paths();
+        if roots.is_empty() {
+            self.status = "请先输入扫描根目录（多个用 ; 分隔）".into();
+            cx.notify();
+            return;
+        }
+        let (roots, missing): (Vec<_>, Vec<_>) = roots.into_iter().partition(|r| r.is_dir());
+        if roots.is_empty() {
+            self.status = format!(
+                "目录不存在: {}",
+                missing
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+            .into();
+            cx.notify();
+            return;
+        }
+        // 新一轮：递增代次并重置令牌（旧轮次的迟到回调会被代次校验丢弃）
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
+        self.scan_cancel.reset();
+        let cancel = self.scan_cancel.clone();
+        self.scanning = true;
+        self.status = if roots.len() == 1 {
+            format!("正在扫描 {} ...", roots[0].display())
+        } else {
+            format!("正在扫描 {} 个目录 ...", roots.len())
+        }
+        .into();
+        cx.notify();
+        let root_str = roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(";");
+        let scanned_roots = roots.clone();
+        let missing_count = missing.len();
+        self.scan_task = Some(cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_spawn(async move { Scanner::new().scan_roots_with_cancel(&roots, &cancel) })
+                .await;
+            this.update(cx, |this, cx| {
+                // 旧轮次的迟到回调：完全忽略，避免覆盖新一轮列表/状态
+                if generation != this.scan_generation {
+                    return;
+                }
+                // 被用户取消：丢弃不完整结果，保留上一轮列表
+                if this.scan_cancel.is_cancelled() {
+                    this.scanning = false;
+                    this.scan_pending = false;
+                    this.status = "扫描已停止".into();
+                    cx.notify();
+                    return;
+                }
+                this.rows = results
+                    .into_iter()
+                    .map(|info| ProjectRow {
+                        info,
+                        selected: false,
+                    })
+                    .collect();
+                this.sort_rows();
+                this.scanning = false;
+                this.detail_ix = this.rows.first().map(|_| 0);
+                this.reset_detail_scroll();
+                this.ensure_detail_visible(cx);
+                this.remember_roots(&scanned_roots);
+                let total: u64 = this.rows.iter().map(|r| r.info.target_size).sum();
+                let suffix = if missing_count > 0 {
+                    format!("（忽略 {missing_count} 个不存在的目录）")
+                } else {
+                    String::new()
+                };
+                this.status = format!(
+                    "扫描完成：{} 个项目，target 合计 {}{suffix}",
+                    this.rows.len(),
+                    format_size(total)
+                )
+                .into();
+                // 写入历史（tokio 后台执行，不阻塞界面）
+                if let Some(store) = this.store.clone() {
+                    let infos: Vec<ProjectInfo> =
+                        this.rows.iter().map(|r| r.info.clone()).collect();
+                    let known_str = join_roots(&this.known_roots);
+                    let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                        store.record_scan(&infos).await?;
+                        store.set_setting("scan_root", &root_str).await?;
+                        store.set_setting("known_roots", &known_str).await?;
+                        Ok(())
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let result = task.await;
+                        this.update(cx, |this, cx| {
+                            match result {
+                                Ok(()) => this.refresh_history(cx),
+                                Err(err) => {
+                                    this.status =
+                                        format!("{}（历史记录失败: {err}）", this.status).into();
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                } else {
+                    this.refresh_history(cx);
+                }
+                cx.notify();
+                // 扫描期间新拖入/选择的根目录：本轮结束后补扫
+                if std::mem::take(&mut this.scan_pending) {
+                    this.start_scan(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// 停止当前扫描：请求后台遍历尽快退出，界面立即恢复可操作
+    fn stop_scan(&mut self, cx: &mut Context<Self>) {
+        if !self.scanning {
+            return;
+        }
+        self.scan_cancel.cancel();
+        self.scanning = false;
+        self.scan_pending = false;
+        self.status = "正在停止扫描…".into();
+        cx.notify();
+    }
+
+    /// 异步刷新详情面板的大小历史缓存
+    fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        self.history.clear();
+        let Some((store, path)) = self.store.clone().zip(
+            self.detail_ix
+                .and_then(|ix| self.rows.get(ix))
+                .map(|r| r.info.path.clone()),
+        ) else {
+            return;
+        };
+        let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+            let history = store.history(&path, HISTORY_LIMIT).await?;
+            Ok((path, history))
+        });
+        self.history_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if let Ok((path, history)) = result {
+                    // 详情仍指向同一项目时才应用，避免换行竞态
+                    let current = this
+                        .detail_ix
+                        .and_then(|ix| this.rows.get(ix))
+                        .map(|r| &r.info.path);
+                    if current == Some(&path) {
+                        this.history = history;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// 清空大小历史（确认后执行），完成后刷新详情
+    fn start_clear_history(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            self.status = "历史数据库不可用".into();
+            cx.notify();
+            return;
+        };
+        let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+            store.clear_history().await?;
+            Ok(())
+        });
+        self.history_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.history.clear();
+                        this.status = "已清除扫描历史".into();
+                        this.refresh_history(cx);
+                    }
+                    Err(err) => this.status = format!("清除历史失败: {err}").into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// 把定向重算结果写入历史快照，完成后刷新详情历史
+    fn persist_snapshot(&mut self, infos: Vec<ProjectInfo>, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            self.refresh_history(cx);
+            return;
+        };
+        let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+            store.record_scan(&infos).await?;
+            Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if let Err(err) = result {
+                    eprintln!("写入历史快照失败: {err}");
+                }
+                this.refresh_history(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 用定向重算结果原地更新对应行（保持排序与选中），并记录快照
+    fn apply_infos(&mut self, infos: Vec<ProjectInfo>, cx: &mut Context<Self>) {
+        let mut updated = Vec::with_capacity(infos.len());
+        for info in infos {
+            if let Some(row) = self.rows.iter_mut().find(|r| r.info.path == info.path) {
+                row.info = info.clone();
+            }
+            updated.push(info);
+        }
+        self.sort_rows();
+        self.persist_snapshot(updated, cx);
+        cx.notify();
+    }
+
+    /// 启动单项目清理：完成后定向重算该项目大小
+    fn start_clean(&mut self, ix: usize, level: CleanLevel, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(ix) else {
+            return;
+        };
+        let path = row.info.path.clone();
+        let name = row.info.name.clone();
+        self.status = format!("正在清理 {name} 的{} ...", level.label()).into();
+        cx.notify();
+        self.clean_task = Some(cx.spawn(async move |this, cx| {
+            let (result, infos) = cx
+                .background_spawn(async move {
+                    let result = clean(&path, level);
+                    let infos = Scanner::new().scan_projects(&[path]);
+                    (result, infos)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let total: u64 = this.rows.iter().map(|r| r.info.target_size).sum();
+                this.status = match result {
+                    Ok(freed) => format!(
+                        "已释放 {}（{}），target 合计 {}",
+                        format_size(freed),
+                        level.label(),
+                        format_size(total)
+                    ),
+                    Err(err) => format!("清理失败: {err}"),
+                }
+                .into();
+                this.apply_infos(infos, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// 批量清理勾选项：完成后定向重算这些项目
+    fn start_clean_selected(&mut self, level: CleanLevel, cx: &mut Context<Self>) {
+        let targets: Vec<PathBuf> = self
+            .rows
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| r.info.path.clone())
+            .collect();
+        if targets.is_empty() {
+            self.status = "请先勾选要清理的项目".into();
+            cx.notify();
+            return;
+        }
+        self.status = format!("正在清理 {} 个项目的{} ...", targets.len(), level.label()).into();
+        cx.notify();
+        self.clean_task = Some(cx.spawn(async move |this, cx| {
+            let (freed, infos) = cx
+                .background_spawn(async move {
+                    let mut freed = 0u64;
+                    for path in &targets {
+                        match clean(path, level) {
+                            Ok(f) => freed += f,
+                            Err(err) => eprintln!("清理 {} 失败: {err}", path.display()),
+                        }
+                    }
+                    let infos = Scanner::new().scan_projects(&targets);
+                    (freed, infos)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.status = format!(
+                    "批量清理完成，已释放 {}（{}）",
+                    format_size(freed),
+                    level.label()
+                )
+                .into();
+                this.apply_infos(infos, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// 勾选/取消勾选某行
+    fn toggle_selected(&mut self, ix: usize, on: bool, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.get_mut(ix) {
+            row.selected = on;
+        }
+        cx.notify();
+    }
+
+    /// 勾选/取消勾选给定行（当前页签可见行）
+    fn toggle_rows(&mut self, visible: &[usize], on: bool, cx: &mut Context<Self>) {
+        for &ix in visible {
+            if let Some(row) = self.rows.get_mut(ix) {
+                row.selected = on;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 按当前排序方式重排项目行，并保持详情选中项不变
+    fn sort_rows(&mut self) {
+        let detail_path = self
+            .detail_ix
+            .and_then(|ix| self.rows.get(ix))
+            .map(|row| row.info.path.clone());
+        let desc = self.sort_desc;
+        match self.sort {
+            SortMode::Size => self.rows.sort_by(|a, b| {
+                let ord = a.info.target_size.cmp(&b.info.target_size);
+                if desc { ord.reverse() } else { ord }
+            }),
+            SortMode::Name => self.rows.sort_by(|a, b| {
+                let ord = a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase());
+                if desc { ord.reverse() } else { ord }
+            }),
+            SortMode::LastBuild => self.rows.sort_by(|a, b| {
+                let ord = a.info.last_build.cmp(&b.info.last_build);
+                if desc { ord.reverse() } else { ord }
+            }),
+            SortMode::Path => self.rows.sort_by(|a, b| {
+                let ord = a
+                    .info
+                    .path
+                    .to_string_lossy()
+                    .cmp(&b.info.path.to_string_lossy());
+                if desc { ord.reverse() } else { ord }
+            }),
+        }
+        self.detail_ix =
+            detail_path.and_then(|path| self.rows.iter().position(|row| row.info.path == path));
+    }
+
+    /// 点击表头：同列切换升/降序，换列使用该列的默认方向
+    fn click_sort(&mut self, mode: SortMode, cx: &mut Context<Self>) {
+        let desc = if self.sort == mode {
+            !self.sort_desc
+        } else {
+            mode.default_desc()
+        };
+        self.set_sort(mode, desc, cx);
+    }
+
+    /// 切换排序方式并持久化
+    fn set_sort(&mut self, mode: SortMode, desc: bool, cx: &mut Context<Self>) {
+        self.sort = mode;
+        self.sort_desc = desc;
+        self.sort_rows();
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if let Some(store) = self.store.clone() {
+            let key = mode.key(desc);
+            let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                store.set_setting("sort", &key).await?;
+                Ok(())
+            });
+            self.settings_task = Some(cx.spawn(async move |_, _| {
+                if let Err(err) = task.await {
+                    eprintln!("保存排序方式失败: {err}");
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// 当前页签的可见行号：0 = 全部，>=1 = 对应根目录下的项目
+    fn visible_indices(&self) -> Vec<usize> {
+        if self.tab >= 1 {
+            let root_ix = self.tab - 1;
+            (0..self.rows.len())
+                .filter(|&ix| self.root_of(&self.rows[ix].info.path) == Some(root_ix))
+                .collect()
+        } else {
+            (0..self.rows.len()).collect()
+        }
+    }
+
+    /// 详情面板跟随页签：选中行不在可见范围内时切到第一项（无可见项则清空）
+    fn ensure_detail_visible(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible_indices();
+        if !self.detail_ix.is_some_and(|ix| visible.contains(&ix)) {
+            self.detail_ix = visible.first().copied();
+            self.reset_detail_scroll();
+            self.refresh_history(cx);
+        }
+    }
+
+    /// 详情滚动回顶部（切换项目或页签时避免停留在旧位置）
+    fn reset_detail_scroll(&self) {
+        self.detail_scroll
+            .request_offset(Point::new(px(0.), px(0.)));
+    }
+
+    /// 切换页签并同步详情面板
+    fn set_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.tab == ix {
+            return;
+        }
+        self.tab = ix;
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.ensure_detail_visible(cx);
+        self.reset_detail_scroll();
+        cx.notify();
+    }
+
+    fn toggle_fold_breakdown(&mut self) {
+        self.fold_breakdown = !self.fold_breakdown;
+    }
+
+    fn toggle_fold_clean(&mut self) {
+        self.fold_clean = !self.fold_clean;
+    }
+
+    fn toggle_fold_history(&mut self) {
+        self.fold_history = !self.fold_history;
+    }
+
+    /// 详情分区标题行：点击展开/折叠
+    fn section_header(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        folded: bool,
+        toggle: fn(&mut RutargetApp),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                toggle(this);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(SharedString::from(title)),
+            )
+            .child(
+                Icon::new(if folded {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .small()
+                .text_color(hsla(0., 0., 0.45, 1.)),
+            )
+    }
+
+    /// 生成清理操作按钮，点击弹出确认对话框
+    fn clean_button(
+        &self,
+        id: &'static str,
+        ix: usize,
+        level: CleanLevel,
+        label: &'static str,
+        danger: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let name = SharedString::from(
+            self.rows
+                .get(ix)
+                .map(|row| row.info.name.clone())
+                .unwrap_or_default(),
+        );
+        let button = Button::new((id, ix)).small().label(label);
+        let button = if danger {
+            button.danger()
+        } else {
+            button.outline()
+        };
+        button.on_click({
+            let this = cx.entity().downgrade();
+            move |_, window, cx| {
+                open_clean_dialog(this.clone(), name.clone(), ix, level, danger, window, cx);
+            }
+        })
+    }
+
+    /// 工具栏：添加文件夹 + 扫描 + 批量清理（根目录列表见页签栏）
+    fn render_toolbar(
+        &self,
+        selected_count: usize,
+        selected_total: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let dim = hsla(0., 0., 0.45, 1.);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .bg(rgb(0xffffff))
+            .border_b_1()
+            .border_color(rgb(0xd9d9de))
+            .child(
+                Button::new("pick-roots")
+                    .outline()
+                    .small()
+                    .label("添加文件夹…")
+                    .icon(IconName::FolderOpen)
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_roots(window, cx))),
+            )
+            .child(
+                Button::new("scan")
+                    .primary()
+                    .small()
+                    .label("扫描")
+                    .icon(IconName::Search)
+                    .disabled(self.scanning)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_scan(cx))),
+            )
+            .when(self.scanning, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Spinner::new().with_size(px(14.)))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0x2f6fed))
+                                .child(SharedString::from("正在扫描…")),
+                        )
+                        .child(
+                            Button::new("stop-scan")
+                                .outline()
+                                .small()
+                                .label("停止")
+                                .icon(IconName::CircleX)
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_scan(cx))),
+                        ),
+                )
+            })
+            .child(div().flex_grow_1())
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(dim)
+                    .child(SharedString::from(format!(
+                        "已选 {selected_count} 项 · {}",
+                        format_size(selected_total)
+                    ))),
+            )
+            .child({
+                let clean_this = cx.entity().downgrade();
+                Button::new("clean-selected")
+                    .danger()
+                    .small()
+                    .label("清理选中")
+                    .icon(IconName::Delete)
+                    .disabled(selected_count == 0)
+                    .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                        let mut menu = menu.max_w(px(260.));
+                        for (label, level, danger) in [
+                            ("清理 incremental", CleanLevel::Incremental, false),
+                            ("清理 debug", CleanLevel::Debug, false),
+                            ("清理 release", CleanLevel::Release, false),
+                            ("清理全部（cargo clean）", CleanLevel::All, true),
+                        ] {
+                            let this = clean_this.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .icon(IconName::Delete)
+                                    .danger(danger)
+                                    .on_click(move |_, window, cx| {
+                                        let this = this.clone();
+                                        open_batch_clean_dialog(
+                                            this,
+                                            selected_count,
+                                            level,
+                                            danger,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+            })
+    }
+
+    /// 页签栏：项目列表 / 每个根目录一个文件夹页签
+    ///
+    /// 自绘而非用框架 TabBar：未激活页签之间需要可见的竖线分隔，
+    /// 而 TabBar 默认变体的分隔边框颜色是透明的。
+    /// 文件夹页签可拖动排序；页签过多时横向滚动（滚轮 + 底部滚动条）。
+    fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
+        let mut entries: Vec<(String, usize)> = vec![("项目列表".to_string(), 0)];
+        for (ix, root) in self.roots.iter().enumerate() {
+            let label = root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.display().to_string());
+            entries.push((label, ix + 1));
+        }
+
+        let active = self.tab;
+        let mut row = div().flex().items_center().h(px(36.));
+        for (pos, (label, ix)) in entries.into_iter().enumerate() {
+            if pos > 0 {
+                row = row.child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(rgb(0xd9d9de)));
+            }
+            let selected = active == ix;
+            let mut tab = div()
+                .id(("tab", ix))
+                .h(px(36.))
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .px(px(14.))
+                .text_sm()
+                .border_b_2()
+                .border_color(if selected {
+                    rgb(0x2f6fed)
+                } else {
+                    rgb(0xffffff)
+                })
+                .text_color(if selected {
+                    rgb(0x2f6fed)
+                } else {
+                    rgb(0x666666)
+                })
+                .when(!selected, |this| {
+                    this.hover(|style| style.bg(rgb(0xf0f4fd)))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(ix, cx)));
+            if ix >= 1 {
+                // 文件夹页签：拖动可调整顺序
+                let root_ix = ix - 1;
+                let preview = SharedString::from(label.clone());
+                tab = tab
+                    .on_drag(TabDrag { from: root_ix }, move |_, _, _, cx| {
+                        cx.new(|_| TabDragPreview {
+                            label: preview.clone(),
+                        })
+                    })
+                    .drag_over::<TabDrag>(|style, _, _, _| {
+                        style
+                            .border_l(px(2.))
+                            .border_color(rgb(0x2f6fed))
+                            .bg(rgb(0xeef4ff))
+                    })
+                    .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                        this.reorder_root(drag.from, root_ix, cx);
+                    }));
+            }
+            row = row.child(tab.child(SharedString::from(label)));
+        }
+        div()
+            .px(px(12.))
+            .bg(rgb(0xffffff))
+            .border_b_1()
+            .border_color(rgb(0xd9d9de))
+            .child(
+                div()
+                    .id("tab-scroll")
+                    .relative()
+                    .h(px(36.))
+                    .flex()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tab_scroll)
+                    .child(row)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(6.))
+                            .child(
+                                Scrollbar::new(&self.tab_scroll)
+                                    .id("tab-scrollbar")
+                                    .axis(ScrollbarAxis::Horizontal)
+                                    .scrollbar_show(ScrollbarShow::Scrolling),
+                            ),
+                    ),
+            )
+    }
+
+    /// 拖动页签调整根目录顺序（同步当前页签与持久化顺序）
+    fn reorder_root(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to || from >= self.roots.len() || to >= self.roots.len() {
+            return;
+        }
+        // 记录当前激活的根目录路径，重排后重新定位页签
+        let active_path = self
+            .tab
+            .checked_sub(1)
+            .and_then(|ix| self.roots.get(ix))
+            .cloned();
+        let root = self.roots.remove(from);
+        self.roots.insert(to, root);
+        self.tab = active_path
+            .and_then(|path| self.roots.iter().position(|root| *root == path))
+            .map_or(self.tab, |pos| pos + 1);
+        let roots = self.roots.clone();
+        self.remember_roots(&roots);
+        self.persist_known_roots(cx);
+        cx.notify();
+    }
+
+    /// 扫描中的呼吸进度线（rgpui 循环动画，空闲时占位 2px 防止列表跳动）
+    fn render_scan_indicator(&self) -> AnyElement {
+        if !self.scanning {
+            return div().h(px(2.)).w_full().into_any_element();
+        }
+        div()
+            .h(px(3.))
+            .w_full()
+            .bg(rgb(0xdbe8ff))
+            .with_animation(
+                "scan-pulse",
+                Animation::new(Duration::from_millis(900)).repeat_synced(),
+                |el, delta| {
+                    let pulse = 0.15 + 0.85 * (1.0 - (2.0 * delta - 1.0).abs());
+                    el.bg(rgb(0x2f6fed)).opacity(pulse)
+                },
+            )
+            .into_any_element()
+    }
+
+    /// 可点击的表头：同列切换升降序，当前列显示方向箭头
+    fn sort_header(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        mode: SortMode,
+        width: Option<f32>,
+        right_align: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = self.sort == mode;
+        let color = if active {
+            rgb(0x2f6fed).into()
+        } else {
+            hsla(0., 0., 0.45, 1.)
+        };
+        let mut cell = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .cursor_pointer()
+            .text_xs()
+            .text_color(color)
+            .hover(|style| style.text_color(rgb(0x2f6fed)))
+            .on_click(cx.listener(move |this, _, _, cx| this.click_sort(mode, cx)))
+            .child(SharedString::from(label));
+        if let Some(width) = width {
+            cell = cell.w(px(width));
+        }
+        if right_align {
+            cell = cell.justify_end();
+        }
+        if active {
+            cell = cell.child(
+                Icon::new(if self.sort_desc {
+                    IconName::ArrowDown
+                } else {
+                    IconName::ArrowUp
+                })
+                .small(),
+            );
+        }
+        cell
+    }
+
+    /// 左侧列表：表头 + 虚拟化项目行
+    fn render_project_list(&self, cx: &mut Context<Self>) -> Div {
+        let visible = self.visible_indices();
+        let all_selected = !visible.is_empty() && visible.iter().all(|&ix| self.rows[ix].selected);
+        let columns = self.columns;
+        let visible_for_header = visible.clone();
+
+        let dim = hsla(0., 0., 0.45, 1.);
+        let header =
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(6.))
+                .bg(rgb(0xf3f4f8))
+                .border_b_1()
+                .border_color(rgb(0xd9d9de))
+                .child(Checkbox::new("select-all").checked(all_selected).on_change(
+                    cx.listener_value(move |this, on: bool, _, cx| {
+                        this.toggle_rows(&visible_for_header, on, cx);
+                    }),
+                ))
+                .child(
+                    self.sort_header("sort-name", "项目", SortMode::Name, None, false, cx)
+                        .flex_grow_1(),
+                )
+                .when(columns.path, |this| {
+                    this.child(self.sort_header(
+                        "sort-path",
+                        "所在目录",
+                        SortMode::Path,
+                        Some(220.),
+                        false,
+                        cx,
+                    ))
+                })
+                .when(columns.size, |this| {
+                    this.child(self.sort_header(
+                        "sort-size",
+                        "Target",
+                        SortMode::Size,
+                        Some(96.),
+                        true,
+                        cx,
+                    ))
+                })
+                .when(columns.last_build, |this| {
+                    this.child(self.sort_header(
+                        "sort-last",
+                        "最后构建",
+                        SortMode::LastBuild,
+                        Some(120.),
+                        false,
+                        cx,
+                    ))
+                });
+
+        let list = if visible.is_empty() {
+            div()
+                .flex_grow_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.))
+                        .when(self.scanning, |this| {
+                            this.child(
+                                Spinner::new()
+                                    .with_size(px(28.))
+                                    .color(rgb(0x2f6fed).into()),
+                            )
+                        })
+                        .child(div().text_sm().text_color(hsla(0., 0., 0.55, 1.)).child(
+                            SharedString::from(if self.scanning {
+                                "正在扫描项目，请稍候…"
+                            } else if self.rows.is_empty() {
+                                "暂无项目。输入扫描根目录后点击「扫描」。"
+                            } else {
+                                "没有符合条件的项目。"
+                            }),
+                        )),
+                )
+        } else {
+            let visible_in = visible.clone();
+            div()
+                .flex_grow_1()
+                .relative()
+                .child(
+                    uniform_list(
+                        "project-list",
+                        visible.len(),
+                        cx.processor(move |this, range: Range<usize>, _window, cx| {
+                            let mut items = Vec::new();
+                            for pos in range {
+                                let Some(ix) = visible_in.get(pos).copied() else {
+                                    continue;
+                                };
+                                let Some(row) = this.rows.get(ix) else {
+                                    continue;
+                                };
+                                let selected = row.selected;
+                                let name = row.info.name.clone();
+                                let path = row.info.path.clone();
+                                let target_dir = row.info.target_dir.clone();
+                                let size_text = format_size(row.info.target_size);
+                                let last_text = row
+                                    .info
+                                    .last_build
+                                    .map(format_relative_time)
+                                    .unwrap_or_else(|| "—".to_string());
+                                let dir_text = path
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                // 列宽 220px（约 36 列 ASCII），过长保留尾部目录名，悬停显示完整路径
+                                let dir_short = shorten_path_tail(&dir_text, 36);
+                                let item = div()
+                                    .id(("row", ix))
+                                    .w_full()
+                                    .h(px(29.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .border_b_1()
+                                    .border_color(rgb(0xeff0f4))
+                                    .when(selected, |this| this.bg(rgb(0xe8f0fe)))
+                                    .hover(|style| style.bg(rgb(0xf0f4fd)))
+                                    .child(Checkbox::new(("sel", ix)).checked(selected).on_change(
+                                        cx.listener_value(move |this, on: bool, _, cx| {
+                                            this.toggle_selected(ix, on, cx)
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_grow_1()
+                                            .text_sm()
+                                            .child(SharedString::from(name.clone())),
+                                    )
+                                    .when(columns.path, |this| {
+                                        this.child(
+                                            div()
+                                                .w(px(220.))
+                                                .text_xs()
+                                                .text_color(dim)
+                                                .truncate()
+                                                .child(SharedString::from(dir_short)),
+                                        )
+                                    })
+                                    .when(columns.size, |this| {
+                                        this.child(
+                                            div()
+                                                .w(px(96.))
+                                                .text_sm()
+                                                .text_right()
+                                                .child(SharedString::from(size_text)),
+                                        )
+                                    })
+                                    .when(columns.last_build, |this| {
+                                        this.child(
+                                            div()
+                                                .w(px(120.))
+                                                .text_xs()
+                                                .text_color(dim)
+                                                .child(SharedString::from(last_text)),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.detail_ix = Some(ix);
+                                        this.reset_detail_scroll();
+                                        this.refresh_history(cx);
+                                        cx.notify();
+                                    }));
+                                // 右键目标行已被选中且选中不止一行：菜单作用于整组选中项
+                                let selected_paths: Vec<PathBuf> = if selected {
+                                    this.rows
+                                        .iter()
+                                        .filter(|r| r.selected)
+                                        .map(|r| r.info.path.clone())
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let batch = selected_paths.len() > 1;
+                                let batch_count = selected_paths.len();
+                                items.push(item.context_menu({
+                                    let this = cx.entity().downgrade();
+                                    let path = path.clone();
+                                    let target_dir = target_dir.clone();
+                                    let name = name.clone();
+                                    let batch_paths = selected_paths.clone();
+                                    move |menu, _, _| {
+                                        if batch {
+                                            let mut menu = menu.max_w(px(340.)).item(
+                                                PopupMenuItem::new(SharedString::from(format!(
+                                                    "已选 {batch_count} 个项目"
+                                                )))
+                                                .disabled(true),
+                                            );
+                                            menu = menu.separator();
+                                            for (label, level, danger) in [
+                                                (
+                                                    "清理选中项 incremental",
+                                                    CleanLevel::Incremental,
+                                                    false,
+                                                ),
+                                                ("清理选中项 debug", CleanLevel::Debug, false),
+                                                ("清理选中项 release", CleanLevel::Release, false),
+                                                (
+                                                    "清理选中项全部（cargo clean）",
+                                                    CleanLevel::All,
+                                                    true,
+                                                ),
+                                            ] {
+                                                let this = this.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label)
+                                                        .icon(IconName::Delete)
+                                                        .danger(danger)
+                                                        .on_click(move |_, window, cx| {
+                                                            let this = this.clone();
+                                                            open_batch_clean_dialog(
+                                                                this,
+                                                                batch_count,
+                                                                level,
+                                                                danger,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                );
+                                            }
+                                            let joined = batch_paths
+                                                .iter()
+                                                .map(|p| p.to_string_lossy().into_owned())
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            return menu.separator().item(
+                                                PopupMenuItem::new(SharedString::from(format!(
+                                                    "复制 {batch_count} 个项目路径"
+                                                )))
+                                                .icon(IconName::Copy)
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(joined.clone()),
+                                                    );
+                                                }),
+                                            );
+                                        }
+                                        let mut menu = menu
+                                            .max_w(px(300.))
+                                            .item(
+                                                PopupMenuItem::new("在资源管理器中显示")
+                                                    .icon(IconName::FolderOpen)
+                                                    .on_click({
+                                                        let path = path.clone();
+                                                        move |_, _, cx| cx.reveal_path(&path)
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("复制项目路径")
+                                                    .icon(IconName::Copy)
+                                                    .on_click({
+                                                        let path = path.clone();
+                                                        move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    path.to_string_lossy()
+                                                                        .into_owned(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    }),
+                                            );
+                                        if let Some(dir) = &target_dir {
+                                            let dir = dir.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new("打开 target 目录")
+                                                    .icon(IconName::Folder)
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_with_system(&dir);
+                                                    }),
+                                            );
+                                        }
+                                        let mut menu = menu.separator();
+                                        for (label, level, danger) in [
+                                            ("清理 incremental", CleanLevel::Incremental, false),
+                                            ("清理 debug", CleanLevel::Debug, false),
+                                            ("清理 release", CleanLevel::Release, false),
+                                            ("清理全部（cargo clean）", CleanLevel::All, true),
+                                        ] {
+                                            let this = this.clone();
+                                            let name = name.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .icon(IconName::Delete)
+                                                    .danger(danger)
+                                                    .on_click(move |_, window, cx| {
+                                                        let this = this.clone();
+                                                        let name = name.clone();
+                                                        open_clean_dialog(
+                                                            this,
+                                                            name.into(),
+                                                            ix,
+                                                            level,
+                                                            danger,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    }
+                                }));
+                            }
+                            items
+                        }),
+                    )
+                    .track_scroll(&self.list_scroll)
+                    .h_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .w(Scrollbar::width())
+                        .child(
+                            Scrollbar::new(&self.list_scroll)
+                                .id("project-list-scrollbar")
+                                .axis(ScrollbarAxis::Vertical)
+                                .scrollbar_show(ScrollbarShow::Always),
+                        ),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .h_full()
+            .flex_grow_1()
+            .bg(rgb(0xffffff))
+            .border_r_1()
+            .border_color(rgb(0xd9d9de))
+            .child(header)
+            .child(list)
+    }
+
+    /// 右侧详情：空间分解 + 清理按钮 + 大小历史
+    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // 标签/值一行
+        let kv = |key: &str, value: String, indent: f32, dim: bool| {
+            let key_color = if dim {
+                hsla(0., 0., 0.55, 1.)
+            } else {
+                hsla(0., 0., 0.2, 1.)
+            };
+            div()
+                .flex()
+                .justify_between()
+                .pl(px(indent))
+                .py(px(2.))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(key_color)
+                        .child(SharedString::from(key.to_string())),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(hsla(0., 0., 0.2, 1.))
+                        .child(SharedString::from(value)),
+                )
+        };
+
+        let Some(row) = self.detail_ix.and_then(|ix| self.rows.get(ix)) else {
+            return div()
+                .h_full()
+                .px(px(16.))
+                .py(px(24.))
+                .text_sm()
+                .text_color(hsla(0., 0., 0.55, 1.))
+                .child(SharedString::from("选择左侧项目查看详情。"))
+                .overflow_y_scrollbar()
+                .into_any_element();
+        };
+        let ix = self.detail_ix.unwrap_or(0);
+        let info = &row.info;
+        let path_text = info.path.to_string_lossy().into_owned();
+        let custom_target = info
+            .target_dir
+            .as_ref()
+            .filter(|td| **td != info.path.join("target"))
+            .map(|td| format!("target: {}", td.display()));
+        let last_text = info
+            .last_build
+            .map(format_relative_time)
+            .unwrap_or_else(|| "—".to_string());
+
+        // 空间分解
+        let mut breakdown = Vec::new();
+        match &info.breakdown {
+            Some(b) => {
+                breakdown.push(kv("target 合计", format_size(b.total), 0., false));
+                for profile in &b.profiles {
+                    breakdown.push(kv(&profile.name, format_size(profile.total), 8., false));
+                    for (key, value) in [
+                        ("incremental", profile.incremental),
+                        ("deps", profile.deps),
+                        ("build", profile.build),
+                    ] {
+                        if value > 0 {
+                            breakdown.push(kv(key, format_size(value), 20., true));
+                        }
+                    }
+                }
+                if b.other > 0 {
+                    breakdown.push(kv("其他", format_size(b.other), 8., true));
+                }
+            }
+            None => {
+                breakdown.push(kv("尚未构建", "0 B".to_string(), 0., true));
+            }
+        }
+
+        // 历史（新→旧，附相邻变化；异步缓存，见 refresh_history）
+        let history = &self.history;
+        let mut history_rows = Vec::new();
+        for (i, entry) in history.iter().enumerate() {
+            let delta = match history.get(i + 1) {
+                Some(older) if entry.size >= older.size => {
+                    format!("+{}", format_size(entry.size - older.size))
+                }
+                Some(older) => format!("-{}", format_size(older.size - entry.size)),
+                None if history.len() < HISTORY_LIMIT => "首次记录".to_string(),
+                None => "更早记录未显示".to_string(),
+            };
+            history_rows.push(kv(
+                &format_date(entry.time),
+                format!("{}  ({delta})", format_size(entry.size)),
+                0.,
+                true,
+            ));
+        }
+        if history_rows.is_empty() {
+            history_rows.push(kv("暂无历史", "扫描后自动记录".to_string(), 0., true));
+        }
+
+        div()
+            .relative()
+            .h_full()
+            .child(
+                div()
+                    .id("detail-scroll")
+                    .size_full()
+                    .px(px(12.))
+                    .py(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        Card::new()
+                            .flex_shrink_0()
+                            .title(info.name.clone())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(hsla(0., 0., 0.55, 1.))
+                                    .child(SharedString::from(path_text)),
+                            )
+                            .when_some(custom_target, |this, target| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(hsla(0., 0., 0.55, 1.))
+                                        .child(SharedString::from(target)),
+                                )
+                            })
+                            .child(self.section_header(
+                                "fold-breakdown",
+                                "空间分解",
+                                self.fold_breakdown,
+                                Self::toggle_fold_breakdown,
+                                cx,
+                            ))
+                            .when(!self.fold_breakdown, |this| this.children(breakdown))
+                            .child(kv("最后构建", last_text, 0., true)),
+                    )
+                    .child(
+                        Card::new()
+                            .flex_shrink_0()
+                            .child(self.section_header(
+                                "fold-clean",
+                                "清理（只删构建产物，不影响源码）",
+                                self.fold_clean,
+                                Self::toggle_fold_clean,
+                                cx,
+                            ))
+                            .when(!self.fold_clean, |this| {
+                                this.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(8.))
+                                            .child(
+                                                self.clean_button(
+                                                    "clean-inc",
+                                                    ix,
+                                                    CleanLevel::Incremental,
+                                                    "incremental 缓存",
+                                                    false,
+                                                    cx,
+                                                )
+                                                .flex_1(),
+                                            )
+                                            .child(
+                                                self.clean_button(
+                                                    "clean-dbg",
+                                                    ix,
+                                                    CleanLevel::Debug,
+                                                    "debug 产物",
+                                                    false,
+                                                    cx,
+                                                )
+                                                .flex_1(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(8.))
+                                            .child(
+                                                self.clean_button(
+                                                    "clean-rel",
+                                                    ix,
+                                                    CleanLevel::Release,
+                                                    "release 产物",
+                                                    false,
+                                                    cx,
+                                                )
+                                                .flex_1(),
+                                            )
+                                            .child(
+                                                self.clean_button(
+                                                    "clean-all",
+                                                    ix,
+                                                    CleanLevel::All,
+                                                    "全部清理",
+                                                    true,
+                                                    cx,
+                                                )
+                                                .flex_1(),
+                                            ),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(hsla(0., 0., 0.55, 1.)).child(
+                                            SharedString::from(
+                                                "推荐顺序：incremental → debug / release → 全部",
+                                            ),
+                                        ),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        Card::new()
+                            .flex_shrink_0()
+                            .child(self.section_header(
+                                "fold-history",
+                                "大小历史",
+                                self.fold_history,
+                                Self::toggle_fold_history,
+                                cx,
+                            ))
+                            .when(!self.fold_history, |this| this.children(history_rows)),
+                    )
+                    .track_scroll(&self.detail_scroll)
+                    .overflow_y_scroll(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(Scrollbar::width())
+                    .child(
+                        Scrollbar::new(&self.detail_scroll)
+                            .id("detail-scrollbar")
+                            .axis(ScrollbarAxis::Vertical)
+                            .scrollbar_show(ScrollbarShow::Always),
+                    ),
+            )
+            .into_any_element()
+    }
+    /// 自绘标题栏：应用图标 + 名称 + 副标题 + 根目录/视图菜单（窗口按钮与拖拽由 TitleBar 提供）
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> TitleBar {
+        let roots = self.root_paths();
+        let known = self.known_roots.clone();
+        let scanning = self.scanning;
+        let has_roots = !roots.is_empty();
+        let columns = self.columns;
+        let sort = self.sort;
+        let this = cx.entity().downgrade();
+
+        let roots_menu = Button::new("roots-menu")
+            .ghost()
+            .small()
+            .label("根目录")
+            .icon(IconName::FolderClosed)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+                let this = this.clone();
+                move |menu, window, cx| {
+                    let mut menu = menu.max_w(px(360.)).item(
+                        PopupMenuItem::new("选择文件夹…")
+                            .icon(IconName::FolderOpen)
+                            .on_click({
+                                let this = this.clone();
+                                move |_, window, cx| {
+                                    let this = this.clone();
+                                    this.update(cx, |this, cx| {
+                                        this.pick_roots(window, cx);
+                                    })
+                                    .ok();
+                                }
+                            }),
+                    );
+
+                    // 子菜单：已保存根目录，勾选状态 = 当前是否参与扫描
+                    let known_sub = known.clone();
+                    let roots_sub = roots.clone();
+                    let this_sub = this.clone();
+                    menu = menu.submenu_with_icon(
+                        Some(IconName::Folder.into()),
+                        "已保存的根目录",
+                        window,
+                        cx,
+                        move |menu, _, _| {
+                            let mut menu = menu.max_w(px(420.));
+                            if known_sub.is_empty() {
+                                return menu.item(
+                                    PopupMenuItem::new("（暂无，先用「选择文件夹…」添加）")
+                                        .disabled(true),
+                                );
+                            }
+                            for path in &known_sub {
+                                let checked = roots_sub.contains(path);
+                                let label = SharedString::from(path.to_string_lossy().into_owned());
+                                let path = path.clone();
+                                let this = this_sub.clone();
+                                menu =
+                                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                                        move |_, window, cx| {
+                                            let path = path.clone();
+                                            let this = this.clone();
+                                            this.update(cx, |this, cx| {
+                                                this.toggle_root(&path, window, cx);
+                                            })
+                                            .ok();
+                                        },
+                                    ));
+                            }
+                            menu
+                        },
+                    );
+
+                    menu.separator()
+                        .item(
+                            PopupMenuItem::new("立即扫描")
+                                .icon(IconName::Search)
+                                .disabled(scanning)
+                                .on_click({
+                                    let this = this.clone();
+                                    move |_, _, cx| {
+                                        this.update(cx, |this, cx| this.start_scan(cx)).ok();
+                                    }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("清空根目录")
+                                .icon(IconName::Delete)
+                                .danger(true)
+                                .disabled(!has_roots)
+                                .on_click({
+                                    let this = this.clone();
+                                    move |_, window, cx| {
+                                        let this = this.clone();
+                                        this.update(cx, |this, cx| {
+                                            this.clear_roots(window, cx);
+                                        })
+                                        .ok();
+                                    }
+                                }),
+                        )
+                }
+            });
+
+        let view_menu = Button::new("view-menu")
+            .ghost()
+            .small()
+            .label("视图")
+            .icon(IconName::Eye)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+                let this = this.clone();
+                move |menu, window, cx| {
+                    let sub_this = this.clone();
+                    let menu = menu.submenu_with_icon(
+                        Some(IconName::LayoutDashboard.into()),
+                        "显示列",
+                        window,
+                        cx,
+                        move |menu, _, _| {
+                            let mut menu = menu.max_w(px(280.));
+                            menu = menu.item(
+                                PopupMenuItem::new("项目名称（必选）")
+                                    .checked(true)
+                                    .disabled(true),
+                            );
+                            for (label, key, enabled) in [
+                                ("所在目录", "path", columns.path),
+                                ("Target 大小", "size", columns.size),
+                                ("最后构建时间", "last", columns.last_build),
+                            ] {
+                                let this = sub_this.clone();
+                                menu =
+                                    menu.item(PopupMenuItem::new(label).checked(enabled).on_click(
+                                        move |_, _, cx| {
+                                            this.update(cx, |this, cx| this.toggle_column(key, cx))
+                                                .ok();
+                                        },
+                                    ));
+                            }
+                            menu
+                        },
+                    );
+                    let sort_this = this.clone();
+                    let menu = menu.submenu_with_icon(
+                        Some(IconName::SortAscending.into()),
+                        "排序",
+                        window,
+                        cx,
+                        move |menu, _, _| {
+                            let mut menu = menu.max_w(px(240.));
+                            for (label, mode) in [
+                                ("按大小（大到小）", SortMode::Size),
+                                ("按名称（A→Z）", SortMode::Name),
+                                ("按最后构建（新到旧）", SortMode::LastBuild),
+                                ("按项目路径", SortMode::Path),
+                            ] {
+                                let this = sort_this.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label).checked(sort == mode).on_click(
+                                        move |_, _, cx| {
+                                            this.update(cx, |this, cx| {
+                                                this.set_sort(mode, mode.default_desc(), cx)
+                                            })
+                                            .ok();
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        },
+                    );
+                    let this = this.clone();
+                    menu.separator().item(
+                        PopupMenuItem::new("清除扫描历史…")
+                            .icon(IconName::Delete)
+                            .danger(true)
+                            .on_click(move |_, window, cx| {
+                                let this = this.clone();
+                                open_clear_history_dialog(this, window, cx);
+                            }),
+                    )
+                }
+            });
+
+        TitleBar::new().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(24.))
+                        .h(px(24.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(0x2f6fed))
+                        .child(
+                            Icon::new(IconName::HardDrive)
+                                .small()
+                                .text_color(rgb(0xffffff)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child(SharedString::from("rutarget")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(hsla(0., 0., 0.45, 1.))
+                        .child(SharedString::from("Rust Target 目录管理器")),
+                )
+                .child(div().w(px(1.)).h(px(14.)).bg(hsla(0., 0., 0.18, 1.)))
+                .child(roots_menu)
+                .child(view_menu),
+        )
+    }
+
+    /// 状态栏：左侧当前状态，右侧项目汇总
+    fn render_status_bar(&self) -> StatusBar {
+        let total: u64 = self.rows.iter().map(|r| r.info.target_size).sum();
+        let selected_count = self.rows.iter().filter(|r| r.selected).count();
+        let status_icon = if self.scanning {
+            IconName::LoaderCircle
+        } else {
+            IconName::Info
+        };
+        StatusBar::new()
+            .left(vec![
+                StatusBarItem::new(self.status.clone())
+                    .id("status")
+                    .icon(status_icon)
+                    .muted(true),
+            ])
+            .right(vec![
+                StatusBarItem::new(format!("{} 个项目", self.rows.len()))
+                    .id("count")
+                    .muted(true),
+                StatusBarItem::new(format!("target 合计 {}", format_size(total)))
+                    .id("total")
+                    .muted(true),
+                StatusBarItem::new(format!("已选 {selected_count} 项"))
+                    .id("selected")
+                    .muted(selected_count == 0),
+            ])
+    }
+}
+
+impl Render for RutargetApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_count = self.rows.iter().filter(|r| r.selected).count();
+        let selected_total: u64 = self
+            .rows
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| r.info.target_size)
+            .sum();
+
+        div()
+            .id("app-root")
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0xeef0f5))
+            // 接收系统文件管理器拖入的文件夹（rgpui 将 OS 拖放转为 ExternalPaths 载荷）
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.add_dropped_paths(paths.paths().to_vec(), window, cx);
+            }))
+            .child(self.render_title_bar(cx))
+            .child(self.render_toolbar(selected_count, selected_total, cx))
+            .child(self.render_tabs(cx))
+            .child(self.render_scan_indicator())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_grow_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(self.render_project_list(cx))
+                    .child(
+                        div()
+                            .w(px(420.))
+                            .h_full()
+                            .bg(rgb(0xf6f7fa))
+                            .child(self.render_detail(cx)),
+                    ),
+            )
+            .child(self.render_status_bar())
+            // rgpui 的对话框层需由用户视图手动挂载（Root 自身不渲染）
+            .when_some(Root::render_dialog_layer(window, cx), |this, layer| {
+                this.child(layer)
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_index_prefers_longest_prefix() {
+        let roots = vec![PathBuf::from("C:/work"), PathBuf::from("C:/work/sub")];
+        assert_eq!(root_index_of(&roots, Path::new("C:/work/a")), Some(0));
+        assert_eq!(root_index_of(&roots, Path::new("C:/work/sub/a")), Some(1));
+        assert_eq!(root_index_of(&roots, Path::new("C:/other/a")), None);
+        // 按路径组件匹配，同名字符串前缀不算命中
+        assert_eq!(root_index_of(&roots, Path::new("C:/workshop/a")), None);
+    }
+
+    #[test]
+    fn shorten_path_tail_keeps_leaf_and_handles_cjk() {
+        // 短路径原样返回
+        assert_eq!(shorten_path_tail("C:/work/proj", 36), "C:/work/proj");
+        // 过长保留尾部，开头省略
+        let long = "E:/very/deep/workspace/with/lots/of/nested/dirs/my-project-parent";
+        let short = shorten_path_tail(long, 20);
+        assert!(short.starts_with('…'));
+        assert!(short.ends_with("my-project-parent"));
+        assert!(short.len() < long.len());
+        // 中文按 2 列计：6 个汉字 = 12 列，恰好完整保留；8 个汉字 = 16 列需省略
+        assert_eq!(shorten_path_tail("项目目录测试", 12), "项目目录测试");
+        let cut = shorten_path_tail("项目目录测试路径", 12);
+        assert!(cut.starts_with('…'));
+        assert!(cut.ends_with("录测试路径"));
+        assert_eq!(cut.chars().count(), 6); // 省略号 + 5 个汉字
+    }
+
+    #[test]
+    fn sort_setting_roundtrip_and_legacy_defaults() {
+        assert_eq!(SortMode::parse(None), (SortMode::Size, true));
+        assert_eq!(SortMode::parse(Some("name")), (SortMode::Name, false));
+        assert_eq!(SortMode::parse(Some("last:asc")), (SortMode::LastBuild, false));
+        assert_eq!(SortMode::parse(Some("size:desc")), (SortMode::Size, true));
+        assert_eq!(SortMode::Path.key(true), "path:desc");
+        assert_eq!(SortMode::Name.key(false), "name:asc");
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "rutarget-analyzer"
+version.workspace = true
+edition.workspace = true
+description = "rutarget 分析器：target 目录空间分解"
+
+[dependencies]
+rutarget-core.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "rutarget-core"
+version.workspace = true
+edition.workspace = true
+description = "rutarget 核心：数据模型、Analyzer trait、历史存储"
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+thiserror.workspace = true
+toasty.workspace = true
+toasty-driver-turso.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

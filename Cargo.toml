@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rutarget-core",
+    "crates/rutarget-scanner",
+    "crates/rutarget-analyzer",
+    "crates/rutarget-cleaner",
+    "crates/rutarget-cli",
+    "crates/rutarget-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+thiserror = "2"
+toasty = { version = "0.12", features = ["turso"] }
+toasty-driver-turso = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+walkdir = "2"
+
+# rgpui 1.9.0（feat/1.9.0 分支，本地 path 引用，支持热更新）
+rgpui = { path = "../rgpui/crates/rgpui" }
+rgpui-platform = { path = "../rgpui/crates/rgpui-platform" }
+
+rutarget-core = { path = "crates/rutarget-core" }
+rutarget-scanner = { path = "crates/rutarget-scanner" }
+rutarget-analyzer = { path = "crates/rutarget-analyzer" }
+rutarget-cleaner = { path = "crates/rutarget-cleaner" }
+
+# 热更新开发 profile（rgpui dev serve 预检要求 inherits = "dev"）
+[profile.rgpui-hot]
+inherits = "dev"

@@ -1,0 +1,16 @@
+[package]
+name = "rutarget-cli"
+version.workspace = true
+edition.workspace = true
+description = "rutarget 命令行：扫描、列出、清理 Rust target 目录"
+
+[[bin]]
+name = "rutarget"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+rutarget-cleaner.workspace = true
+rutarget-core.workspace = true
+rutarget-scanner.workspace = true
+tokio.workspace = true
