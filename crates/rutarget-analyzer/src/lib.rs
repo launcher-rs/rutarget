@@ -10,7 +10,7 @@ use rutarget_core::CancelToken;
 use rutarget_core::fsutil::directory_size_with_mtime_cancellable;
 use rutarget_core::scan_state::TargetCacheEntry;
 use rutarget_core::targetdir;
-use rutarget_core::{Analyzer, ProfileBreakdown, ProjectInfo, Result, TargetBreakdown};
+use rutarget_core::{Analyzer, ProfileBreakdown, ProjectInfo, Result, TargetBreakdown, TargetDirBreakdown};
 
 /// Rust target 目录分析器（实现 [`Analyzer`] trait）
 pub struct TargetAnalyzer;
@@ -51,6 +51,7 @@ pub fn project_info_from_cache(
         target_dirs,
         target_size: entry.size,
         breakdown: entry.breakdown.clone(),
+        target_breakdowns: Vec::new(), // cache does not store per-target breakdowns yet
         last_build: entry.last_build.map(|secs| {
             std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
         }),
@@ -85,17 +86,23 @@ impl TargetAnalyzer {
                 target_dirs: Vec::new(),
                 target_size: 0,
                 breakdown: None,
+                target_breakdowns: Vec::new(),
                 last_build: None,
             });
         }
         let multi = target_dirs.len() > 1;
         let mut breakdown = TargetBreakdown::default();
+        let mut target_breakdowns: Vec<TargetDirBreakdown> = Vec::new();
         let mut last_build: Option<SystemTime> = None;
         for dir in &target_dirs {
             let scan = analyze_target_cancellable(dir, cancel)?;
             last_build = last_build.max(scan.last_build);
+            target_breakdowns.push(TargetDirBreakdown {
+                path: dir.clone(),
+                breakdown: scan.breakdown.clone(),
+            });
             if multi {
-                // 多个目录时给 profile 名字加上目录前缀，避免两个 debug 混在一起
+                // 多目录时，profile 名加目录前缀，避免 debug/release 重名。
                 let prefix = dir
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -120,6 +127,7 @@ impl TargetAnalyzer {
             target_dirs,
             target_size: breakdown.total,
             breakdown: Some(breakdown),
+            target_breakdowns,
             last_build,
         })
     }

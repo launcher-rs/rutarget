@@ -702,6 +702,8 @@ pub struct RutargetApp {
     fold_breakdown: bool,
     fold_clean: bool,
     fold_history: bool,
+    /// 多 target 目录分解的折叠状态（key=target dir path）
+    folded_target_dirs: std::collections::HashSet<String>,
 }
 
 /// 初始化应用：初始化 Tokio 运行时、打开数据库并创建主窗口
@@ -820,6 +822,7 @@ impl RutargetApp {
                     target_dirs: Vec::new(),
                     target_size: s.size,
                     breakdown: None,
+                    target_breakdowns: Vec::new(),
                     last_build: s.last_build,
                 },
                 selected: false,
@@ -860,6 +863,7 @@ impl RutargetApp {
             fold_breakdown: false,
             fold_clean: false,
             fold_history: false,
+            folded_target_dirs: std::collections::HashSet::new(),
         };
         if has_cached {
             app.sort_rows();
@@ -1176,6 +1180,7 @@ impl RutargetApp {
                     target_dirs: Vec::new(),
                     target_size: 0,
                     breakdown: None,
+                    target_breakdowns: Vec::new(),
                     last_build: None,
                 },
                 selected: false,
@@ -1387,6 +1392,7 @@ impl RutargetApp {
                                 target_dirs: Vec::new(),
                                 target_size: 0,
                                 breakdown: None,
+                                target_breakdowns: Vec::new(),
                                 last_build: None,
                             },
                             DataState::Pending,
@@ -2838,7 +2844,7 @@ impl RutargetApp {
                         .text_sm()
                         .text_color(hsla(0., 0., 0.2, 1.))
                         .child(SharedString::from(value)),
-                )
+                ).into_any_element()
         };
 
         let Some(row) = self.detail_ix.and_then(|ix| self.rows.get(ix)) else {
@@ -2882,32 +2888,103 @@ impl RutargetApp {
             .unwrap_or_else(|| "—".to_string());
 
         // 空间分解
-        let mut breakdown = Vec::new();
+        // 空间分解
+        let mut breakdown: Vec<rgpui::AnyElement> = Vec::new();
         match &info.breakdown {
             Some(b) => {
                 breakdown.push(kv("target 合计", format_size(b.total), 0., false));
-                for profile in &b.profiles {
-                    breakdown.push(kv(&profile.name, format_size(profile.total), 8., false));
-                    for (key, value) in [
-                        ("incremental", profile.incremental),
-                        ("deps", profile.deps),
-                        ("build", profile.build),
-                    ] {
-                        if value > 0 {
-                            breakdown.push(kv(key, format_size(value), 20., true));
+                if info.target_breakdowns.len() > 1 {
+                    for td in &info.target_breakdowns {
+                        let dir_name = td
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| td.path.to_string_lossy().into_owned());
+                        let key = td.path.to_string_lossy().to_string();
+                        let folded = self.folded_target_dirs.contains(&key);
+                        let arrow = if folded { "▸" } else { "▾" };
+                        let label = format!("{arrow} {dir_name}");
+                        let size = format_size(td.breakdown.total);
+                        let key2 = key.clone();
+                        breakdown.push(
+                            div()
+                                .id(SharedString::from(format!("tdir-{}", key)))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .pl(px(8.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .hover(|style| style.bg(rgb(0xf3f5f8)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.folded_target_dirs.contains(&key2) {
+                                        this.folded_target_dirs.remove(&key2);
+                                    } else {
+                                        this.folded_target_dirs.insert(key2.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_grow_1()
+                                        .text_sm()
+                                        .child(SharedString::from(label)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(hsla(0., 0., 0.35, 1.))
+                                        .child(SharedString::from(size)),
+                                )
+                                .into_any_element(),
+                        );
+                        if !folded {
+                            for profile in &td.breakdown.profiles {
+                                breakdown.push(kv(
+                                    &profile.name,
+                                    format_size(profile.total),
+                                    24.,
+                                    false,
+                                ));
+                                for (sub_key, value) in [
+                                    ("incremental", profile.incremental),
+                                    ("deps", profile.deps),
+                                    ("build", profile.build),
+                                ] {
+                                    if value > 0 {
+                                        breakdown.push(kv(sub_key, format_size(value), 36., true));
+                                    }
+                                }
+                            }
+                            if td.breakdown.other > 0 {
+                                breakdown.push(kv("其他", format_size(td.breakdown.other), 24., true));
+                            }
                         }
                     }
-                }
-                if b.other > 0 {
-                    breakdown.push(kv("其他", format_size(b.other), 8., true));
+                } else {
+                    for profile in &b.profiles {
+                        breakdown.push(kv(&profile.name, format_size(profile.total), 8., false));
+                        for (key, value) in [
+                            ("incremental", profile.incremental),
+                            ("deps", profile.deps),
+                            ("build", profile.build),
+                        ] {
+                            if value > 0 {
+                                breakdown.push(kv(key, format_size(value), 20., true));
+                            }
+                        }
+                    }
+                    if b.other > 0 {
+                        breakdown.push(kv("其他", format_size(b.other), 8., true));
+                    }
                 }
             }
             None => {
-                breakdown.push(kv("尚未构建", "0 B".to_string(), 0., true));
+                breakdown.push(kv("未扫描", "0 B".to_string(), 0., true));
             }
         }
 
-        // 历史（新→旧，附相邻变化；异步缓存，见 refresh_history）
         let history = &self.history;
         let mut history_rows = Vec::new();
         for (i, entry) in history.iter().enumerate() {

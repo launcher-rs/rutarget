@@ -59,6 +59,13 @@ impl TargetBreakdown {
 }
 
 /// Rust 项目扫描结果
+/// Single target directory breakdown (for projects with multiple target dirs).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TargetDirBreakdown {
+    pub path: PathBuf,
+    pub breakdown: TargetBreakdown,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectInfo {
     /// 项目名（取项目目录名）
@@ -70,10 +77,13 @@ pub struct ProjectInfo {
     /// 项目下发现的全部 target 目录（含 `target-shim` 等环境变量指定的目录）
     pub target_dirs: Vec<PathBuf>,
     /// 所有 target 目录的大小合计（字节），未构建为 0
+    /// 所有 target 目录大小合计（字节）
     pub target_size: u64,
-    /// 空间分解，未构建为 None
+    /// 总空间分解（合并所有 target 目录）
     pub breakdown: Option<TargetBreakdown>,
-    /// 最后构建时间（target 内最新修改时间）
+    /// 各 target 目录的分解（多个 target 时用于分开展示）
+    pub target_breakdowns: Vec<TargetDirBreakdown>,
+    /// 最近构建时间（target 内最新修改时间）
     pub last_build: Option<SystemTime>,
 }
 

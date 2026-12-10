@@ -14,7 +14,7 @@ pub mod targetdir;
 
 pub use analyze::Analyzer;
 pub use cancel::CancelToken;
-pub use model::{HistoryEntry, ProfileBreakdown, ProjectInfo, TargetBreakdown};
+pub use model::{HistoryEntry, ProfileBreakdown, ProjectInfo, TargetBreakdown, TargetDirBreakdown};
 pub use scan_state::{
     ProgressHandle, ScanPhase, ScanProgress, TargetCache, TargetCacheEntry, new_progress,
 };

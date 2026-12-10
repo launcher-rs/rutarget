@@ -198,6 +198,7 @@ impl Scanner {
                     target_dirs: Vec::new(),
                     target_size: 0,
                     breakdown: None,
+                    target_breakdowns: Vec::new(),
                     last_build: None,
                 }),
                 stale: None,
@@ -248,6 +249,7 @@ impl Scanner {
                 target_dirs: target_dirs.clone(),
                 target_size: 0,
                 breakdown: None,
+                target_breakdowns: Vec::new(),
                 last_build: None,
             });
         let entry = cache_entry_from(&info, fingerprint);
