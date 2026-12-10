@@ -2463,15 +2463,43 @@ impl RutargetApp {
                                     .color(rgb(0x2f6fed).into()),
                             )
                         })
-                        .child(div().text_sm().text_color(hsla(0., 0., 0.55, 1.)).child(
-                            SharedString::from(if self.scanning {
-                                "正在扫描项目，请稍候…"
-                            } else if self.rows.is_empty() {
-                                "暂无项目。添加扫描目录后点击「扫描」。"
-                            } else {
-                                "没有符合条件的项目。"
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().text_sm().text_color(hsla(0., 0., 0.55, 1.)).child(
+                                    SharedString::from(if self.scanning {
+                                        "正在扫描项目，请稍候…"
+                                    } else if self.rows.is_empty() {
+                                        "暂无项目"
+                                    } else {
+                                        "没有符合当前筛选的项目。"
+                                    }),
+                                ))
+                                .when(!self.scanning && self.rows.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x888888))
+                                            .child("点击顶部“添加扫描目录”，或直接将文件夹拖拽到窗口中"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(4.))
+                                            .px(px(12.))
+                                            .py(px(8.))
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(rgb(0xd9d9de))
+                                            .bg(rgb(0xfafafa))
+                                            .text_xs()
+                                            .text_color(rgb(0x666666))
+                                            .child("提示：支持拖拽文件夹添加扫描目录"),
+                                    )
+                                }),
+                        ),
                 )
         } else {
             let visible_in = visible.clone();
