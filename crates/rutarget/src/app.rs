@@ -368,6 +368,37 @@ fn open_batch_clean_dialog(
 }
 
 /// 弹出清除扫描历史确认对话框
+
+/// 确认移除单个扫描目录
+fn open_remove_root_dialog(
+    this: WeakEntity<RutargetApp>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let label = path.to_string_lossy().to_string();
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let this = this.clone();
+        let path = path.clone();
+        alert
+            .title(SharedString::from("移除扫描目录"))
+            .description(SharedString::from(format!(
+                "将从扫描列表中移除该目录：\n{label}\n\n不会删除磁盘上的文件。"
+            )))
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text("移除")
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text("取消")
+                    .show_cancel(true),
+            )
+            .on_ok(move |_, window, cx| {
+                this.update(cx, |this, cx| this.remove_saved_root(&path, window, cx))
+                    .ok();
+                true
+            })
+    });
+}
 fn open_clear_history_dialog(this: WeakEntity<RutargetApp>, window: &mut Window, cx: &mut App) {
     window.open_alert_dialog(cx, move |alert, _, _| {
         let this = this.clone();
@@ -2217,9 +2248,10 @@ impl RutargetApp {
                             .text_color(rgb(0x999999))
                             .hover(|s| s.bg(rgb(0xfbe9e9)).text_color(rgb(0xd13438)))
                             .child("×")
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |_this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.remove_saved_root(&remove_path, window, cx);
+                                let weak = cx.entity().downgrade();
+                                open_remove_root_dialog(weak, remove_path.clone(), window, cx);
                             })),
                     );
                 }
@@ -3097,9 +3129,7 @@ impl RutargetApp {
                                         .on_click(move |_, window, cx| {
                                             let path = path.clone();
                                             let this = this.clone();
-                                            this.update(cx, |this, cx| {
-                                                this.remove_saved_root(&path, window, cx);
-                                            }).ok();
+                                            open_remove_root_dialog(this, path, window, cx);
                                         }),
                                 );
                             }
