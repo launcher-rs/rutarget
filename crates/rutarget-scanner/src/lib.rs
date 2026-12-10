@@ -211,7 +211,7 @@ impl Scanner {
         let entry = cache.get(&key);
         // 指纹一致：直接复用；不一致但有旧条目：先用旧值占位（标记"上次"），阶段 2 再刷新
         let cached = entry
-            .filter(|e| e.fingerprint == fingerprint)
+            .filter(|e| e.fingerprint == fingerprint && target_dirs.len() <= 1)
             .map(|e| project_info_from_cache(dir, name.clone(), target_dirs.clone(), e));
         let stale = entry
             .filter(|e| e.fingerprint != fingerprint)
