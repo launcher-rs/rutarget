@@ -2184,10 +2184,12 @@ impl RutargetApp {
                     this.hover(|style| style.bg(rgb(0xf0f4fd)))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tab(ix, cx)));
+
+            let mut tab_content = div().flex().items_center().gap(px(6.)).child(SharedString::from(label.clone()));
             if ix >= 1 {
-                // 文件夹页签：拖动可调整顺序
                 let root_ix = ix - 1;
                 let preview = SharedString::from(label.clone());
+                let remove_path = self.roots.get(root_ix).cloned();
                 tab = tab
                     .on_drag(TabDrag { from: root_ix }, move |_, _, _, cx| {
                         cx.new(|_| TabDragPreview {
@@ -2203,8 +2205,26 @@ impl RutargetApp {
                     .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                         this.reorder_root(drag.from, root_ix, cx);
                     }));
+
+                if let Some(remove_path) = remove_path {
+                    tab_content = tab_content.child(
+                        div()
+                            .id(("tab-close", ix))
+                            .ml(px(2.))
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .text_xs()
+                            .text_color(rgb(0x999999))
+                            .hover(|s| s.bg(rgb(0xfbe9e9)).text_color(rgb(0xd13438)))
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.remove_saved_root(&remove_path, window, cx);
+                            })),
+                    );
+                }
             }
-            row = row.child(tab.child(SharedString::from(label)));
+            row = row.child(tab.child(tab_content));
         }
         div()
             .px(px(12.))
@@ -3062,10 +3082,12 @@ impl RutargetApp {
                             }
                             for path in &known_for_remove {
                                 let missing = !path.is_dir();
+                                let full = path.to_string_lossy().to_string();
+                                let short = shorten_path_tail(&full, 48);
                                 let label = if missing {
-                                    SharedString::from(format!("移除：{}  [失效]", path.to_string_lossy()))
+                                    SharedString::from(format!("移除：{}  [失效]", short))
                                 } else {
-                                    SharedString::from(format!("移除：{}", path.to_string_lossy()))
+                                    SharedString::from(format!("移除：{}", short))
                                 };
                                 let path = path.clone();
                                 let this = remove_this.clone();
