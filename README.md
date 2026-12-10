@@ -1,84 +1,89 @@
 # rutarget
 
-Rust target 目录清理工具：扫描指定目录下的 Rust 项目，统计 target 目录空间占用并提供分解视图，支持安全清理与历史趋势查看。
+Rust `target` 目录管理器。扫描磁盘上的 Rust 项目，统计 `target` 目录占用空间并按构建产物分解，支持安全清理与大小历史追踪。
 
-提供图形界面（GUI）和命令行（CLI）两种使用方式。
+提供图形界面（GPUI）和命令行（CLI）两种使用方式，两者共用同一份本地数据。
 
 ## 功能
 
-- **项目扫描**：递归发现包含 Cargo.toml 的项目，自动过滤 workspace 成员；扫描过程中实时显示已发现项目与统计进度。
-- **空间分解**：按 profile / incremental / deps / build 等维度展示 target 占用；支持多个 target 目录（如 target、target-fresh）分开展示。
-- **安全清理**：只清理构建产物，不触碰源码。支持按 incremental / debug / release / 全部（cargo clean）清理；遇到被占用文件会尽量跳过并给出失败项。
-- **历史记录**：记录扫描后的大小快照，可查看项目 target 体积变化。
-- **图形界面**：项目列表、排序、目录管理、批量选择、清理状态提示等。
+- **项目扫描**：遍历指定根目录，发现含 `Cargo.toml` 的项目，自动去重 workspace 成员；支持限制扫描深度、随时停止、实时进度，并做了磁盘 I/O 降载，避免拖慢系统。
+- **两阶段扫描**：先快速发现项目并用浅层指纹命中体积缓存，只对发生变化的项目做深度统计。首次全量扫描较慢，之后 `target` 未变化时几乎瞬时完成。
+- **空间分解**：把 `target` 拆解为 debug / release / 自定义 profile / 交叉编译目录，并进一步分为 `incremental` / `deps` / `build` / 其余，定位空间大头；同时识别 `target`、`target-fresh` 等多个 target 目录并分开统计。
+- **安全清理**：按级别只删除构建产物，永不触碰源码。四级由轻到重：`incremental` 缓存 → debug → release → 全部（`cargo clean`）。遇到被占用文件会尽量跳过并汇总失败原因；清理前检测正在运行的程序并给出提醒。
+- **历史追踪**：每次扫描记录大小快照，可查看各项目 target 大小的变化趋势；相同数据不会重复入库。
+- **图形界面**：自绘标题栏、项目列表表头点击排序、按根目录分页签（可拖拽排序）、勾选批量清理、数据状态标记与悬停解释、扫描详情面板、停止按钮、应用图标。
 
-## 项目结构
+## 工作区结构
 
 | crate | 说明 |
 | --- | --- |
-| rutarget-core | 核心模型、目录识别、大小统计、历史存储、取消与进度等基础能力 |
-| rutarget-scanner | 项目发现（含 workspace 过滤）与扫描调度 |
-| rutarget-analyzer | target 目录空间分解 |
-| rutarget-cleaner | 分级清理逻辑 |
-| rutarget-cli | 命令行入口（list / scan / clean / history） |
-| rutarget | GUI 应用 |
+| `rutarget-core` | 数据模型、目录遍历与大小统计、体积缓存与扫描状态、历史存储（toasty/turso）、取消令牌、格式化工具 |
+| `rutarget-scanner` | 项目发现（含 workspace 去重）、分阶段扫描与并行调度 |
+| `rutarget-analyzer` | `target` 目录按 profile 的空间分解与缓存条目转换 |
+| `rutarget-cleaner` | 分级安全清理与失败诊断 |
+| `rutarget-cli` | 命令行入口（`list` / `scan` / `clean` / `history`） |
+| `rutarget` | GPUI 桌面界面（可执行文件名 `rutarget`） |
 
-## 构建
+## 依赖
 
-依赖：Rust（edition 2024）。
+- Rust edition 2024，大部分依赖来自 crates.io（clap、tokio、walkdir、ignore、toasty、chrono、serde 等）。
+- GUI 依赖 [rgpui](https://github.com/launcher-rs/rgpui) 的 `feat/1.9.0` 分支，以 Git 依赖方式引入：
 
-GUI 依赖 rgpui（通过 Git 依赖获取）：
+  ```toml
+  rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+  rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+  ```
 
-`toml
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-`
+  命令行部分（`rutarget-cli`）不依赖 rgpui，可独立构建，无需拉取该仓库。
 
-构建与运行：
+## 构建与运行
 
-`bash
-# GUI
+```bash
+# 图形界面
 cargo build -p rutarget
 cargo run -p rutarget
 
-# CLI
+# 命令行
 cargo build -p rutarget-cli
 cargo run -p rutarget-cli -- --help
-`
+```
 
-## CLI 用法
+配置文件中的 `[profile.rgpui-hot]` 用于配合 rgpui 的热更新开发流程；GUI crate 的 `hot-reload` feature 用于透传 `rgpui/hot-reload`。
 
-`bash
-# 列出已扫描记录的项目
+## 命令行用法
+
+```bash
+# 列出最近一次扫描入库的项目
 rutarget-cli list
 
-# 扫描目录（可传多个目录，默认当前目录）
+# 扫描目录（可多个，默认当前目录）并入库
 rutarget-cli scan ~/work ~/repos
 
-# 查看某个项目的历史记录（可按名称或项目路径）
+# 查看某项目 target 大小历史（--limit 控制条数，默认 10）
 rutarget-cli history my-project --limit 20
 
-# 清理（默认清理 incremental，较安全）
+# 清理（默认只清 incremental 缓存，最安全）
 rutarget-cli clean my-project
 
 # 指定清理级别
 rutarget-cli clean my-project --debug
 rutarget-cli clean my-project --release
-rutarget-cli clean my-project --all        # 等价于 cargo clean
-`
+rutarget-cli clean my-project --all        # 等价 cargo clean
+```
 
-list / history / clean 中的项目参数支持项目名（唯一时可模糊匹配）或项目目录路径。
+`list` / `history` / `clean` 中的项目既可按名字（需唯一，大小写不敏感）指定，也可直接传项目根目录路径。
 
 ## 数据存储
 
-扫描历史与设置存储在平台数据目录下的 rutarget/rutarget.db（Windows 通常为 %APPDATA%\rutarget\rutarget.db）。GUI 与 CLI 共用同一份数据。
+扫描历史与设置存放在平台数据目录下的 `rutarget/rutarget.db`（Windows 为 `%APPDATA%\rutarget\rutarget.db`）。GUI 与 CLI 共用同一份数据。体积缓存以 JSON 形式保存在 `settings` 表的 `target_cache_v1` 键下。
 
-## 开发与测试
+## 测试
 
-`bash
-cargo check --workspace
+```bash
 cargo test --workspace
-`
+```
+
+目录大小扫描方法的对比与手工基准测试见 [`docs/size-scan-benchmark.md`](./docs/size-scan-benchmark.md)。
 
 ## 许可证
 
