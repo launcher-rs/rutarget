@@ -10,7 +10,9 @@ use rutarget_core::CancelToken;
 use rutarget_core::fsutil::directory_size_with_mtime_cancellable;
 use rutarget_core::scan_state::TargetCacheEntry;
 use rutarget_core::targetdir;
-use rutarget_core::{Analyzer, ProfileBreakdown, ProjectInfo, Result, TargetBreakdown, TargetDirBreakdown};
+use rutarget_core::{
+    Analyzer, ProfileBreakdown, ProjectInfo, Result, TargetBreakdown, TargetDirBreakdown,
+};
 
 /// Rust target 目录分析器（实现 [`Analyzer`] trait）
 pub struct TargetAnalyzer;
@@ -52,9 +54,9 @@ pub fn project_info_from_cache(
         target_size: entry.size,
         breakdown: entry.breakdown.clone(),
         target_breakdowns: Vec::new(), // cache does not store per-target breakdowns yet
-        last_build: entry.last_build.map(|secs| {
-            std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
-        }),
+        last_build: entry
+            .last_build
+            .map(|secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)),
     }
 }
 
@@ -466,13 +468,14 @@ mod tests {
         assert_eq!(info.target_dirs.len(), 2);
         // 250 + 100 字节产物，外加 target-shim 的 CACHEDIR.TAG 3 字节
         assert_eq!(info.target_size, 353);
-        assert!(info
-            .breakdown
-            .as_ref()
-            .unwrap()
-            .profiles
-            .iter()
-            .any(|p| p.name == "target-shim/debug"));
+        assert!(
+            info.breakdown
+                .as_ref()
+                .unwrap()
+                .profiles
+                .iter()
+                .any(|p| p.name == "target-shim/debug")
+        );
         assert_eq!(info.breakdown.as_ref().unwrap().debug_size(), 350);
 
         let _ = fs::remove_dir_all(&tmp);

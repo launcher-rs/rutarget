@@ -1,3 +1,8 @@
+// 手工基准测试辅助代码（默认 #[ignore]，不参与常规测试）：
+// 这里以可读性优先，允许部分 lint 的宽松写法。
+#![allow(clippy::single_match, clippy::collapsible_if, clippy::type_complexity)]
+#![allow(clippy::get_first, clippy::manual_flatten)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -115,8 +120,8 @@ fn size_ignore_serial(path: &Path) -> u64 {
 }
 
 fn size_ignore_parallel(path: &Path) -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     let total = Arc::new(AtomicU64::new(0));
     let walker = ignore::WalkBuilder::new(path)
         .hidden(false)
@@ -170,7 +175,9 @@ fn size_powershell(path: &Path) -> Result<u64, String> {
 }
 
 fn num_cpus() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
 }
 
 #[derive(Clone)]
@@ -206,7 +213,12 @@ where
             }
         }
     }
-    BenchResult { name: name.to_string(), size, durations, error }
+    BenchResult {
+        name: name.to_string(),
+        size,
+        durations,
+        error,
+    }
 }
 
 fn shuffle<T>(items: &mut [T]) {
@@ -214,7 +226,9 @@ fn shuffle<T>(items: &mut [T]) {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1);
-    if seed == 0 { seed = 1; }
+    if seed == 0 {
+        seed = 1;
+    }
     for i in (1..items.len()).rev() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -248,25 +262,68 @@ fn bench_directory_size_methods() {
     println!();
 
     let mut benches: Vec<(String, Box<dyn FnMut() -> Result<u64, String> + '_>)> = Vec::new();
-    benches.push(("fs_recursive (std)".into(), Box::new(|| Ok(size_fs_recursive(path)))));
-    benches.push(("fs_iterative (std)".into(), Box::new(|| Ok(size_fs_iterative(path)))));
+    benches.push((
+        "fs_recursive (std)".into(),
+        Box::new(|| Ok(size_fs_recursive(path))),
+    ));
+    benches.push((
+        "fs_iterative (std)".into(),
+        Box::new(|| Ok(size_fs_iterative(path))),
+    ));
     benches.push(("walkdir".into(), Box::new(|| Ok(size_walkdir(path)))));
-    benches.push(("rutarget::fsutil::directory_size (prod)".into(), Box::new(|| Ok(rutarget_core::fsutil::directory_size(path)))));
-    benches.push(("dua_core (1 thread, ParentFirst)".into(), Box::new(|| Ok(size_dua_core(path, 1, dua_core::Order::ParentFirst)))));
-    benches.push((format!("dua_core ({threads} threads, ParentFirst)"), Box::new(move || Ok(size_dua_core(path, threads, dua_core::Order::ParentFirst)))));
-    benches.push((format!("dua_core ({threads} threads, Completion)"), Box::new(move || Ok(size_dua_core(path, threads, dua_core::Order::Completion)))));
-    benches.push(("ignore (serial)".into(), Box::new(|| Ok(size_ignore_serial(path)))));
-    benches.push(("ignore (parallel)".into(), Box::new(|| Ok(size_ignore_parallel(path)))));
-    benches.push(("pwsh Get-ChildItem (Windows)".into(), Box::new(|| size_powershell(path))));
+    benches.push((
+        "rutarget::fsutil::directory_size (prod)".into(),
+        Box::new(|| Ok(rutarget_core::fsutil::directory_size(path))),
+    ));
+    benches.push((
+        "dua_core (1 thread, ParentFirst)".into(),
+        Box::new(|| Ok(size_dua_core(path, 1, dua_core::Order::ParentFirst))),
+    ));
+    benches.push((
+        format!("dua_core ({threads} threads, ParentFirst)"),
+        Box::new(move || Ok(size_dua_core(path, threads, dua_core::Order::ParentFirst))),
+    ));
+    benches.push((
+        format!("dua_core ({threads} threads, Completion)"),
+        Box::new(move || Ok(size_dua_core(path, threads, dua_core::Order::Completion))),
+    ));
+    benches.push((
+        "ignore (serial)".into(),
+        Box::new(|| Ok(size_ignore_serial(path))),
+    ));
+    benches.push((
+        "ignore (parallel)".into(),
+        Box::new(|| Ok(size_ignore_parallel(path))),
+    ));
+    benches.push((
+        "pwsh Get-ChildItem (Windows)".into(),
+        Box::new(|| size_powershell(path)),
+    ));
 
     shuffle(&mut benches);
-    println!("Order (shuffled): {}", benches.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" | "));
+    println!(
+        "Order (shuffled): {}",
+        benches
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
 
     let mut results = Vec::new();
     for (name, mut f) in benches {
         let r = run_bench(&name, runs, &mut f);
-        let avg = if r.durations.is_empty() { "-".into() } else {
-            format!("{:.2} ms", r.durations.iter().map(|d| d.as_secs_f64() * 1000.0).sum::<f64>() / r.durations.len() as f64)
+        let avg = if r.durations.is_empty() {
+            "-".into()
+        } else {
+            format!(
+                "{:.2} ms",
+                r.durations
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .sum::<f64>()
+                    / r.durations.len() as f64
+            )
         };
         println!("  done: {:<42} avg={avg}", r.name);
         results.push(r);
@@ -274,38 +331,78 @@ fn bench_directory_size_methods() {
 
     let ref_size = results.iter().filter_map(|r| r.size).next();
     println!();
-    println!("{:<42} {:>12} {:>12} {:>12} {:>12}  size", "method", "run1(ms)", "run2(ms)", "run3(ms)", "avg(ms)");
+    println!(
+        "{:<42} {:>12} {:>12} {:>12} {:>12}  size",
+        "method", "run1(ms)", "run2(ms)", "run3(ms)", "avg(ms)"
+    );
     println!("{}", "-".repeat(130));
     for r in &results {
         let ms = |d: Duration| format!("{:.2}", d.as_secs_f64() * 1000.0);
-        let r1 = r.durations.get(0).map(|d| ms(*d)).unwrap_or_else(|| "-".into());
-        let r2 = r.durations.get(1).map(|d| ms(*d)).unwrap_or_else(|| "-".into());
-        let r3 = r.durations.get(2).map(|d| ms(*d)).unwrap_or_else(|| "-".into());
-        let avg = if r.durations.is_empty() { "-".into() } else {
-            format!("{:.2}", r.durations.iter().map(|d| d.as_secs_f64() * 1000.0).sum::<f64>() / r.durations.len() as f64)
+        let r1 = r
+            .durations
+            .get(0)
+            .map(|d| ms(*d))
+            .unwrap_or_else(|| "-".into());
+        let r2 = r
+            .durations
+            .get(1)
+            .map(|d| ms(*d))
+            .unwrap_or_else(|| "-".into());
+        let r3 = r
+            .durations
+            .get(2)
+            .map(|d| ms(*d))
+            .unwrap_or_else(|| "-".into());
+        let avg = if r.durations.is_empty() {
+            "-".into()
+        } else {
+            format!(
+                "{:.2}",
+                r.durations
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .sum::<f64>()
+                    / r.durations.len() as f64
+            )
         };
         let size_str = match r.size {
             Some(s) => {
                 let mut out = fmt_bytes(s);
-                if let Some(rs) = ref_size { if rs != s { out.push_str("  [MISMATCH]"); } }
+                if let Some(rs) = ref_size {
+                    if rs != s {
+                        out.push_str("  [MISMATCH]");
+                    }
+                }
                 out
             }
             None => "-".into(),
         };
-        println!("{:<42} {:>12} {:>12} {:>12} {:>12}  {size_str}", r.name, r1, r2, r3, avg);
-        if let Some(e) = &r.error { println!("  ERROR: {e}"); }
+        println!(
+            "{:<42} {:>12} {:>12} {:>12} {:>12}  {size_str}",
+            r.name, r1, r2, r3, avg
+        );
+        if let Some(e) = &r.error {
+            println!("  ERROR: {e}");
+        }
     }
 
     let mut ranked: Vec<_> = results.iter().filter(|r| !r.durations.is_empty()).collect();
     ranked.sort_by(|a, b| {
-        let aa = a.durations.iter().map(|d| d.as_secs_f64()).sum::<f64>() / a.durations.len() as f64;
-        let bb = b.durations.iter().map(|d| d.as_secs_f64()).sum::<f64>() / b.durations.len() as f64;
+        let aa =
+            a.durations.iter().map(|d| d.as_secs_f64()).sum::<f64>() / a.durations.len() as f64;
+        let bb =
+            b.durations.iter().map(|d| d.as_secs_f64()).sum::<f64>() / b.durations.len() as f64;
         aa.partial_cmp(&bb).unwrap()
     });
     println!();
     println!("Ranking (fastest avg):");
     for (i, r) in ranked.iter().enumerate() {
-        let avg = r.durations.iter().map(|d| d.as_secs_f64() * 1000.0).sum::<f64>() / r.durations.len() as f64;
+        let avg = r
+            .durations
+            .iter()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .sum::<f64>()
+            / r.durations.len() as f64;
         println!("  {}. {} ({:.2} ms)", i + 1, r.name, avg);
     }
 }

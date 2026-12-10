@@ -6,7 +6,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-
 use rutarget_analyzer::{TargetAnalyzer, cache_entry_from, project_info_from_cache};
 use rutarget_core::fsutil::project_key;
 use rutarget_core::parallel;
@@ -155,22 +154,22 @@ impl Scanner {
             if cancel.is_cancelled() {
                 break;
             }
-            if let Some(p) = progress {
-                if let Ok(mut g) = p.lock() {
-                    g.current_dir = root
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .or_else(|| Some(root.to_string_lossy().into_owned()));
-                }
+            if let Some(p) = progress
+                && let Ok(mut g) = p.lock()
+            {
+                g.current_dir = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .or_else(|| Some(root.to_string_lossy().into_owned()));
             }
             self.find_projects_impl(root, cancel, progress, &seen, &out, sink);
         }
 
-        if let Some(p) = progress {
-            if let Ok(mut g) = p.lock() {
-                g.current_dir = None;
-                g.discovered = out.lock().map(|o| o.len()).unwrap_or(g.discovered);
-            }
+        if let Some(p) = progress
+            && let Ok(mut g) = p.lock()
+        {
+            g.current_dir = None;
+            g.discovered = out.lock().map(|o| o.len()).unwrap_or(g.discovered);
         }
 
         let dirs = out.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -360,16 +359,17 @@ impl Scanner {
                 break;
             }
             let n = visited_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n % 1000 == 0 {
-                if let Some(p) = progress_ref {
-                    if let Ok(mut g) = p.lock() {
-                        g.visited += 1000;
-                        g.current_dir = entry.file_name().to_str().map(|s| s.to_owned());
-                    }
-                }
+            if n.is_multiple_of(1000)
+                && let Some(p) = progress_ref
+                && let Ok(mut g) = p.lock()
+            {
+                g.visited += 1000;
+                g.current_dir = entry.file_name().to_str().map(|s| s.to_owned());
             }
 
-            let Some(ft) = entry.file_type() else { continue; };
+            let Some(ft) = entry.file_type() else {
+                continue;
+            };
             if !ft.is_dir() {
                 continue;
             }
@@ -383,34 +383,32 @@ impl Scanner {
                 }
                 drop(seen_g);
 
-                if let Some(sink) = sink {
-                    if let Ok(mut q) = sink.lock() {
-                        q.push(dir.clone());
-                    }
+                if let Some(sink) = sink
+                    && let Ok(mut q) = sink.lock()
+                {
+                    q.push(dir.clone());
                 }
                 if let Ok(mut o) = out.lock() {
                     o.push(dir.clone());
-                    if let Some(p) = progress_ref {
-                        if let Ok(mut g) = p.lock() {
-                            g.discovered = o.len();
-                            g.current_dir = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-                        }
+                    if let Some(p) = progress_ref
+                        && let Ok(mut g) = p.lock()
+                    {
+                        g.discovered = o.len();
+                        g.current_dir = dir.file_name().map(|n| n.to_string_lossy().into_owned());
                     }
-                } else {
-                    if let Some(p) = progress_ref {
-                        if let Ok(mut g) = p.lock() {
-                            g.current_dir = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-                        }
-                    }
+                } else if let Some(p) = progress_ref
+                    && let Ok(mut g) = p.lock()
+                {
+                    g.current_dir = dir.file_name().map(|n| n.to_string_lossy().into_owned());
                 }
             }
         }
 
-        if let Some(p) = progress {
-            if let Ok(mut g) = p.lock() {
-                let n = visited.load(std::sync::atomic::Ordering::Relaxed);
-                g.visited += n % 1000;
-            }
+        if let Some(p) = progress
+            && let Ok(mut g) = p.lock()
+        {
+            let n = visited.load(std::sync::atomic::Ordering::Relaxed);
+            g.visited += n % 1000;
         }
     }
 }
@@ -506,8 +504,7 @@ mod tests {
     /// 两阶段扫描：缓存命中时阶段 2 无需重扫，指纹变化后重新统计
     #[test]
     fn staged_scan_reuses_cache_then_refreshes() {
-        let root =
-            std::env::temp_dir().join(format!("rutarget-staged-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rutarget-staged-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let project = root.join("demo");
         let deps = project.join("target/debug/deps");
@@ -562,8 +559,7 @@ mod tests {
     /// 发现阶段应实时上报进度（遍历数、发现数），让用户看到阶段 1 在动
     #[test]
     fn discover_reports_live_progress() {
-        let root =
-            std::env::temp_dir().join(format!("rutarget-progress-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rutarget-progress-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for name in ["a", "b"] {
             fs::create_dir_all(root.join(name)).unwrap();
@@ -587,8 +583,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn scan_roots_dedups_equivalent_paths() {
-        let root =
-            std::env::temp_dir().join(format!("rutarget-scan-dedup-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rutarget-scan-dedup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let project = root.join("demo");
         fs::create_dir_all(project.join("target/debug/deps")).unwrap();

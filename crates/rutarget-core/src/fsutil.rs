@@ -4,8 +4,8 @@
 //! 线程数做了上限控制，避免在外层并行扫描时过度抢占 CPU。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::CancelToken;
@@ -113,21 +113,21 @@ pub fn directory_size_with_mtime_cancellable(
                 total.fetch_add(meta.len(), Ordering::Relaxed);
             }
 
-            if let Ok(modified) = meta.modified() {
-                if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
-                    let secs = dur.as_secs();
-                    // Relaxed is enough: we only need a max-ish timestamp for display/cache hint.
-                    let mut cur = latest_secs.load(Ordering::Relaxed);
-                    while secs > cur {
-                        match latest_secs.compare_exchange_weak(
-                            cur,
-                            secs,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        ) {
-                            Ok(_) => break,
-                            Err(next) => cur = next,
-                        }
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+            {
+                let secs = dur.as_secs();
+                // Relaxed is enough: we only need a max-ish timestamp for display/cache hint.
+                let mut cur = latest_secs.load(Ordering::Relaxed);
+                while secs > cur {
+                    match latest_secs.compare_exchange_weak(
+                        cur,
+                        secs,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(next) => cur = next,
                     }
                 }
             }

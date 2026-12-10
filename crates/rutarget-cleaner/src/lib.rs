@@ -454,7 +454,8 @@ mod tests {
 
     #[test]
     fn clean_missing_target_returns_zero() {
-        let root = std::env::temp_dir().join(format!("rutarget-clean-missing-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("rutarget-clean-missing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
@@ -467,7 +468,8 @@ mod tests {
 
     #[test]
     fn clean_detailed_removes_readonly_files() {
-        let root = std::env::temp_dir().join(format!("rutarget-clean-readonly-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("rutarget-clean-readonly-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("target/debug/incremental");
         fs::create_dir_all(&dir).unwrap();
@@ -487,7 +489,8 @@ mod tests {
 
     #[test]
     fn clean_incremental_handles_multiple_profiles_and_triples() {
-        let root = std::env::temp_dir().join(format!("rutarget-clean-multi-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("rutarget-clean-multi-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for (dir, size) in [
             ("target/debug/incremental", 10u64),
@@ -506,8 +509,16 @@ mod tests {
         assert!(!result.has_failures());
         assert!(!root.join("target/debug/incremental").exists());
         assert!(!root.join("target/release/incremental").exists());
-        assert!(!root.join("target/x86_64-pc-windows-msvc/debug/incremental").exists());
-        assert!(!root.join("target/x86_64-pc-windows-msvc/release/incremental").exists());
+        assert!(
+            !root
+                .join("target/x86_64-pc-windows-msvc/debug/incremental")
+                .exists()
+        );
+        assert!(
+            !root
+                .join("target/x86_64-pc-windows-msvc/release/incremental")
+                .exists()
+        );
         assert!(root.join("target/debug/deps").exists());
 
         let _ = fs::remove_dir_all(&root);
@@ -522,7 +533,8 @@ mod tests {
         const FILE_SHARE_READ: u32 = 0x00000001;
         const FILE_SHARE_WRITE: u32 = 0x00000002;
 
-        let root = std::env::temp_dir().join(format!("rutarget-clean-locked-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("rutarget-clean-locked-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("target/debug/deps");
         fs::create_dir_all(&dir).unwrap();
@@ -544,7 +556,12 @@ mod tests {
         // deletable file should be removed; locked file should be reported
         assert!(result.freed >= 32);
         assert!(result.has_failures());
-        assert!(result.failures.iter().any(|f| f.path.ends_with("locked.dll")));
+        assert!(
+            result
+                .failures
+                .iter()
+                .any(|f| f.path.ends_with("locked.dll"))
+        );
         assert!(!deletable.exists());
         assert!(locked.exists());
 

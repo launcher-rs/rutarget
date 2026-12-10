@@ -184,10 +184,7 @@ impl Store {
                 last_build: p.last_build.map(from_unix),
             };
             let key = project_key(&snap.path);
-            if by_key
-                .get(&key)
-                .is_none_or(|cur| snap.time > cur.time)
-            {
+            if by_key.get(&key).is_none_or(|cur| snap.time > cur.time) {
                 by_key.insert(key, snap);
             }
         }
