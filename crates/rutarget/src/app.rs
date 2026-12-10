@@ -1443,9 +1443,15 @@ impl RutargetApp {
                         .map(|n| n.to_string_lossy().into_owned());
                 }
                 let batch_cancel = cancel.clone();
+                let cleaning_for_batch = cleaning_keys.clone();
                 let results = cx
                     .background_spawn(async move {
-                        Scanner::new().analyze_batch(&chunk, &batch_cancel)
+                        Scanner::new().analyze_batch_with_skip(&chunk, &batch_cancel, &|p| {
+                            cleaning_for_batch
+                                .lock()
+                                .ok()
+                                .is_some_and(|g| g.contains(&project_key(p)))
+                        })
                     })
                     .await;
 

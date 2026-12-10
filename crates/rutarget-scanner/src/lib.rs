@@ -257,13 +257,37 @@ impl Scanner {
     /// 阶段 2：批量深度统计缓存未命中的项目（批次内并行，便于逐批上报进度）。
     ///
     /// 返回长度与 `dirs` 一致；取消时未完成的项为 `None`。
+    /// Stage 2: analyze projects that missed cache. Returns None for cancelled/skipped items.
     pub fn analyze_batch(
         &self,
         dirs: &[PathBuf],
         cancel: &CancelToken,
     ) -> Vec<Option<(ProjectInfo, TargetCacheEntry, String)>> {
+        self.analyze_batch_with_skip(dirs, cancel, &|_| false)
+    }
+
+    /// Stage 2 with skip predicate (used to avoid contention with cleanup).
+    pub fn analyze_batch_with_skip<F>(
+        &self,
+        dirs: &[PathBuf],
+        cancel: &CancelToken,
+        should_skip: &F,
+    ) -> Vec<Option<(ProjectInfo, TargetCacheEntry, String)>>
+    where
+        F: Fn(&Path) -> bool + Sync,
+    {
         let cancel_for = cancel.clone();
-        parallel::map_cancellable(dirs, move |dir| self.analyze_miss(dir, &cancel_for), cancel)
+        let out = parallel::map_cancellable(
+            dirs,
+            move |dir| {
+                if should_skip(dir) || cancel_for.is_cancelled() {
+                    return None::<(ProjectInfo, TargetCacheEntry, String)>;
+                }
+                Some(self.analyze_miss(dir, &cancel_for))
+            },
+            cancel,
+        );
+        out.into_iter().map(|x| x.flatten()).collect()
     }
 
     /// 可取消的项目分析
