@@ -650,6 +650,8 @@ pub struct RutargetApp {
     scan_tick_task: Option<Task<()>>,
     /// 扫描进度共享句柄（后台写入、UI 读取，供详情面板展示）
     scan_progress: Option<ProgressHandle>,
+    /// Discovered project dirs streamed during scan (background writes, UI drains).
+    scan_discovered_sink: Option<std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>>,
     /// 体积缓存：浅层指纹未变的项目直接复用上次统计
     target_cache: TargetCache,
     /// 清理任务
@@ -813,6 +815,7 @@ impl RutargetApp {
             scan_task: None,
             scan_tick_task: None,
             scan_progress: None,
+            scan_discovered_sink: None,
             target_cache,
             clean_task: None,
             settings_task: None,
@@ -1044,6 +1047,58 @@ impl RutargetApp {
     }
 
     /// 启动后台扫描：完成后刷新列表并写入历史
+    fn drain_discovered_sink(&mut self) {
+        let Some(sink) = &self.scan_discovered_sink else { return; };
+        let drained: Vec<PathBuf> = {
+            let Ok(mut g) = sink.lock() else { return; };
+            if g.is_empty() { return; }
+            std::mem::take(&mut *g)
+        };
+        let mut changed = false;
+        for dir in drained {
+            let key = project_key(&dir);
+            if self.rows.iter().any(|r| project_key(&r.info.path) == key) {
+                continue;
+            }
+            // Skip likely workspace members during streaming; final filtered result will reconcile.
+            if !rutarget_core::targetdir::resolve(&dir).is_dir() {
+                let mut ancestor = dir.parent();
+                let mut nested_member = false;
+                while let Some(p) = ancestor {
+                    if p.join("Cargo.toml").is_file() {
+                        nested_member = true;
+                        break;
+                    }
+                    ancestor = p.parent();
+                }
+                if nested_member {
+                    continue;
+                }
+            }
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            self.rows.push(ProjectRow {
+                info: ProjectInfo {
+                    name,
+                    path: dir,
+                    target_dir: None,
+                    target_dirs: Vec::new(),
+                    target_size: 0,
+                    breakdown: None,
+                    last_build: None,
+                },
+                selected: false,
+                source: DataState::Pending,
+            });
+            changed = true;
+        }
+        if changed && self.detail_ix.is_none() && !self.rows.is_empty() {
+            self.detail_ix = Some(0);
+        }
+    }
+
     fn start_scan(&mut self, cx: &mut Context<Self>) {
         if self.scanning {
             // 扫描中新增根目录：记下，等本轮结束后补扫
@@ -1109,6 +1164,27 @@ impl RutargetApp {
                 let alive = this
                     .update(cx, |this, cx| {
                         if this.scanning {
+                            this.drain_discovered_sink();
+                            if let Some(progress) = &this.scan_progress {
+                                if let Ok(g) = progress.lock() {
+                                    match g.phase {
+                                        ScanPhase::Discovering => {
+                                            this.status = format!("正在发现项目… 已发现 {} 个", g.discovered).into();
+                                        }
+                                        ScanPhase::Analyzing => {
+                                            let total = g.pending;
+                                            let done = g.done.min(total);
+                                            let name = g.current.as_deref().unwrap_or("");
+                                            if name.is_empty() {
+                                                this.status = format!("正在统计 target 大小… {}/{}", done, total).into();
+                                            } else {
+                                                this.status = format!("正在统计 target 大小… {}/{} ({})", done, total, name).into();
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             cx.notify();
                             true
                         } else {
@@ -1124,17 +1200,20 @@ impl RutargetApp {
 
         let cache = self.target_cache.clone();
         let scan_depth = self.scan_depth;
+        let discovered_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        self.scan_discovered_sink = Some(discovered_sink.clone());
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             // ===== 阶段 1：发现项目（快），命中缓存的项目立即得到完整体积 =====
             let discover_cancel = cancel.clone();
             let discover_progress = progress.clone();
+            let discover_sink = discovered_sink.clone();
             let dirs = cx
                 .background_spawn({
                     let c = discover_cancel.clone();
                     async move {
                         let mut scanner = Scanner::new();
                         scanner.max_depth = scan_depth;
-                        scanner.discover_roots_with_progress(&roots, &c, &discover_progress)
+                        scanner.discover_roots_streaming(&roots, &c, &discover_progress, &discover_sink)
                     }
                 })
                 .await;
@@ -1230,7 +1309,10 @@ impl RutargetApp {
                     });
                 }
                 this.rows = rows;
-                this.sort_rows();
+                // Keep order stable during scanning to avoid list jumping; final sort happens on completion.
+                if missed_n == 0 {
+                    this.sort_rows();
+                }
                 this.detail_ix = this.rows.first().map(|_| 0);
                 this.reset_detail_scroll();
                 if missed_n == 0 {
