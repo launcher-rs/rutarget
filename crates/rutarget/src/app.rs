@@ -558,21 +558,24 @@ struct ProjectRow {
 enum DataState {
     /// 本次扫描刚统计完，值是最新的
     Scanned,
-    /// target 未变化（浅层指纹一致），沿用上次统计的值，值仍然有效
+    /// target 未变化（浅层指纹一致），直接复用上次统计的值
     Unchanged,
-    /// 显示的是上次的值，但 target 已变化，正在重新统计；扫描结束后变成「未刷新」
+    /// 显示的是上次的值，但 target 已变化，正在等待重新统计
     Refreshing,
-    /// 没有任何历史数据，等待本次统计
+    /// 没有任何历史数据，等待首次统计
     Pending,
     /// 没有 target 目录（未构建）
     NoTarget,
+    /// 正在清理该项目 target
+    Cleaning,
+    /// 清理完成（等待/已完成重新统计）
+    Cleaned,
 }
 
 impl DataState {
-    /// 列内短标签。`scanning` 用于区分「正在重新统计」与「本次没轮到」。
     fn label(self, scanning: bool) -> &'static str {
         match self {
-            Self::Scanned => "本次",
+            Self::Scanned => "最新",
             Self::Unchanged => "未变",
             Self::Refreshing => {
                 if scanning {
@@ -583,38 +586,42 @@ impl DataState {
             }
             Self::Pending => "待统计",
             Self::NoTarget => "未构建",
+            Self::Cleaning => "清理中…",
+            Self::Cleaned => "已清理",
         }
     }
 
-    /// 悬停提示：解释这个状态到底意味着什么
     fn hint(self, scanning: bool) -> &'static str {
         match self {
-            Self::Scanned => "本次扫描刚统计完成，数值是最新的",
-            Self::Unchanged => "target 自上次统计后没有变化（浅层指纹一致），直接沿用上次结果，数值有效",
+            Self::Scanned => "本次扫描已统计完成，值是最新的",
+            Self::Unchanged => "target 自上次统计后未变化，复用了上次结果",
             Self::Refreshing => {
                 if scanning {
-                    "target 有变化，正在重新统计；当前显示的是上次的值"
+                    "target 有变化，正在重新统计（当前显示上次值）"
                 } else {
-                    "target 有变化，但本次没有重新统计（扫描被停止），显示的是上次的值"
+                    "target 有变化，但当前未在扫描（当前显示上次值）"
                 }
             }
-            Self::Pending => "没有历史数据，正在等待本次统计",
+            Self::Pending => "没有历史数据，等待首次统计",
             Self::NoTarget => "项目下没有 target 目录（尚未构建），0 B 属正常",
+            Self::Cleaning => "正在清理该项目的 target 目录",
+            Self::Cleaned => "清理已完成，已重新统计该项目",
         }
     }
 
-    /// 标签颜色（沿用界面既有的语义色）
     fn color(self) -> rgpui::Hsla {
         match self {
             Self::Scanned => hsla(142. / 360., 0.7, 0.36, 1.),
             Self::Unchanged => hsla(220. / 360., 0.8, 0.55, 1.),
             Self::Refreshing => hsla(32. / 360., 0.85, 0.45, 1.),
-            Self::Pending | Self::NoTarget => hsla(0., 0., 0.55, 1.),
+            Self::Pending => hsla(0., 0., 0.55, 1.),
+            Self::NoTarget => hsla(0., 0., 0.60, 1.),
+            Self::Cleaning => hsla(28. / 360., 0.90, 0.48, 1.),
+            Self::Cleaned => hsla(142. / 360., 0.65, 0.40, 1.),
         }
     }
 }
 
-/// 页签拖拽载荷：`from` 为根目录索引
 struct TabDrag {
     from: usize,
 }
@@ -1751,6 +1758,9 @@ impl RutargetApp {
         if let Ok(mut g) = self.scan_cleaning_keys.lock() {
             g.insert(key.clone());
         }
+        if let Some(row) = self.rows.iter_mut().find(|r| project_key(&r.info.path) == key) {
+            row.source = DataState::Cleaning;
+        }
         self.status = format!("正在清理 {name} 的{} ...", level.label()).into();
         cx.notify();
         let cleaning_keys = self.scan_cleaning_keys.clone();
@@ -1767,6 +1777,7 @@ impl RutargetApp {
             }
             this.update(cx, |this, cx| {
                 let total: u64 = this.rows.iter().map(|r| r.info.target_size).sum();
+                let ok = result.is_ok();
                 this.status = match result {
                     Ok(outcome) => {
                         let mut text = format!(
@@ -1782,6 +1793,10 @@ impl RutargetApp {
                 }
                 .into();
                 this.apply_infos(infos, cx);
+                if let Some(row) = this.rows.iter_mut().find(|r| project_key(&r.info.path) == key) {
+                    row.source = if ok { DataState::Cleaned } else { DataState::Scanned };
+                }
+                cx.notify();
             })
             .ok();
         }));
@@ -1804,6 +1819,11 @@ impl RutargetApp {
         if let Ok(mut g) = self.scan_cleaning_keys.lock() {
             for k in &keys {
                 g.insert(k.clone());
+            }
+        }
+        for row in &mut self.rows {
+            if keys.contains(&project_key(&row.info.path)) {
+                row.source = DataState::Cleaning;
             }
         }
         self.status = format!("正在清理 {} 个项目的{} ...", targets.len(), level.label()).into();
@@ -1843,6 +1863,12 @@ impl RutargetApp {
                 text.push_str(&format_clean_failures(&failures));
                 this.status = text.into();
                 this.apply_infos(infos, cx);
+                for row in &mut this.rows {
+                    if keys.contains(&project_key(&row.info.path)) {
+                        row.source = DataState::Cleaned;
+                    }
+                }
+                cx.notify();
             })
             .ok();
         }));
@@ -2608,16 +2634,21 @@ impl RutargetApp {
                                                 .child(SharedString::from(last_text)),
                                         )
                                     })
-                                    .child({
-                                        // 状态标签：悬停显示一句话解释，避免这类短标签看不懂
+                                                                        .child({
                                         let label = source.label(this.scanning);
                                         let hint = SharedString::from(source.hint(this.scanning));
-                                        div()
+                                        let mut cell = div()
                                             .id(("state", ix))
-                                            .w(px(64.))
+                                            .w(px(72.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
                                             .text_xs()
-                                            .text_color(source.color())
-                                            .child(SharedString::from(label))
+                                            .text_color(source.color());
+                                        if matches!(source, DataState::Cleaning) {
+                                            cell = cell.child(Spinner::new().with_size(px(12.)).color(source.color().into()));
+                                        }
+                                        cell.child(SharedString::from(label))
                                             .tooltip(move |window, cx| {
                                                 Tooltip::new(hint.clone()).build(window, cx)
                                             })
