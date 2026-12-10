@@ -436,6 +436,24 @@ fn open_clear_history_dialog(this: WeakEntity<RutargetApp>, window: &mut Window,
     });
 }
 
+/// 弹出「关于」对话框：版本、用途与项目主页
+fn open_about_dialog(window: &mut Window, cx: &mut App) {
+    let description = format!(
+        "版本 {}\n\nRust target 目录管理器：扫描磁盘上的 Rust 项目，统计 target 占用并按构建产物分解，支持安全清理与大小历史追踪。\n\n项目主页：https://github.com/launcher-rs/rutarget",
+        crate::update::CURRENT_VERSION
+    );
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        alert
+            .title(SharedString::from("关于 rutarget"))
+            .description(SharedString::from(description.clone()))
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text("关闭")
+                    .show_cancel(false),
+            )
+    });
+}
+
 /// 列表可选列（项目名称列始终显示）
 #[derive(Clone, Copy)]
 struct Columns {
@@ -3518,7 +3536,7 @@ impl RutargetApp {
                         },
                     );
                     let sort_this = this.clone();
-                    let mut menu = menu.submenu_with_icon(
+                    let menu = menu.submenu_with_icon(
                         Some(IconName::SortAscending.into()),
                         "排序",
                         window,
@@ -3547,22 +3565,41 @@ impl RutargetApp {
                         },
                     );
                     let clear_history_this = this.clone();
-                    menu = menu.item(
+                    menu.item(
                         PopupMenuItem::new("清空历史记录…")
                             .icon(IconName::Delete)
                             .danger(true)
                             .on_click(move |_, window, cx| {
                                 open_clear_history_dialog(clear_history_this.clone(), window, cx);
                             }),
-                    );
+                    )
+                }
+            });
+
+        // 帮助菜单：集中放置「检查更新」与「关于」，与常规软件一致
+        let help_menu = Button::new("help-menu")
+            .ghost()
+            .small()
+            .label("帮助")
+            .icon(IconName::Info)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+                let this = this.clone();
+                move |menu, _window, _cx| {
                     let check_update_this = this.clone();
-                    menu.separator().item(
+                    let menu = menu.item(
                         PopupMenuItem::new("检查更新…")
                             .icon(IconName::ArrowDown)
                             .on_click(move |_, window, cx| {
                                 check_update_this
                                     .update(cx, |app, cx| app.check_for_updates(window, cx))
                                     .ok();
+                            }),
+                    );
+                    menu.item(
+                        PopupMenuItem::new("关于 rutarget")
+                            .icon(IconName::Info)
+                            .on_click(move |_, window, cx| {
+                                open_about_dialog(window, cx);
                             }),
                     )
                 }
@@ -3594,15 +3631,10 @@ impl RutargetApp {
                         .font_semibold()
                         .child(SharedString::from("rutarget")),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(hsla(0., 0., 0.45, 1.))
-                        .child(SharedString::from("Rust Target 目录管理器")),
-                )
                 .child(div().w(px(1.)).h(px(14.)).bg(hsla(0., 0., 0.18, 1.)))
                 .child(roots_menu)
-                .child(view_menu),
+                .child(view_menu)
+                .child(help_menu),
         )
     }
 
