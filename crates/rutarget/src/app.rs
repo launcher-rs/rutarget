@@ -2536,7 +2536,7 @@ impl RutargetApp {
                                 let selected = row.selected;
                                 let name = row.info.name.clone();
                                 let path = row.info.path.clone();
-                                let target_dir = row.info.target_dir.clone();
+                                let target_dirs = row.info.target_dirs.clone();
                                 let source = row.source;
                                 let size_text = format_size(row.info.target_size);
                                 let last_text = row
@@ -2637,7 +2637,7 @@ impl RutargetApp {
                                 items.push(item.context_menu({
                                     let this = cx.entity().downgrade();
                                     let path = path.clone();
-                                    let target_dir = target_dir.clone();
+                                    let target_dirs = target_dirs.clone();
                                     let name = name.clone();
                                     let batch_paths = selected_paths.clone();
                                     move |menu, _, _| {
@@ -2723,8 +2723,8 @@ impl RutargetApp {
                                                         }
                                                     }),
                                             );
-                                        if let Some(dir) = &target_dir {
-                                            let dir = dir.clone();
+                                        if target_dirs.len() == 1 {
+                                            let dir = target_dirs[0].clone();
                                             menu = menu.item(
                                                 PopupMenuItem::new("打开 target 目录")
                                                     .icon(IconName::Folder)
@@ -2732,6 +2732,20 @@ impl RutargetApp {
                                                         cx.open_with_system(&dir);
                                                     }),
                                             );
+                                        } else if !target_dirs.is_empty() {
+                                            for dir in &target_dirs {
+                                                let name = dir.file_name()
+                                                    .map(|n| n.to_string_lossy().into_owned())
+                                                    .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+                                                let dir = dir.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(format!("打开 target 目录 ({name})"))
+                                                        .icon(IconName::Folder)
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.open_with_system(&dir);
+                                                        }),
+                                                );
+                                            }
                                         }
                                         let mut menu = menu.separator();
                                         for (label, level, danger) in [
@@ -2842,14 +2856,25 @@ impl RutargetApp {
         let info = &row.info;
         let path_text = info.path.to_string_lossy().into_owned();
         let custom_target = {
-            let default_target = info.path.join("target");
-            let dirs: Vec<String> = info
-                .target_dirs
-                .iter()
-                .filter(|td| **td != default_target)
-                .map(|td| format!("target: {}", td.display()))
-                .collect();
-            (!dirs.is_empty()).then(|| dirs.join("\n"))
+            if info.target_dirs.is_empty() {
+                None
+            } else {
+                let names: Vec<String> = info
+                    .target_dirs
+                    .iter()
+                    .map(|td| {
+                        td.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| td.to_string_lossy().into_owned())
+                    })
+                    .collect();
+                let summary = if names.len() == 1 {
+                    format!("target 目录: {}", names[0])
+                } else {
+                    format!("target 目录 ({}): {}", names.len(), names.join(", "))
+                };
+                Some(summary)
+            }
         };
         let last_text = info
             .last_build
