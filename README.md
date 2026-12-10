@@ -1,5 +1,12 @@
 # rutarget
 
+[![CI](https://github.com/launcher-rs/rutarget/actions/workflows/ci.yml/badge.svg)](https://github.com/launcher-rs/rutarget/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/launcher-rs/rutarget)](https://github.com/launcher-rs/rutarget/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+![Rust edition](https://img.shields.io/badge/rust%20edition-2024-orange)
+[![Stars](https://img.shields.io/github/stars/launcher-rs/rutarget?style=social)](https://github.com/launcher-rs/rutarget/stargazers)
+
 Rust `target` 目录管理器。扫描磁盘上的 Rust 项目，统计 `target` 目录占用空间并按构建产物分解，支持安全清理与大小历史追踪。
 
 提供图形界面（GPUI）和命令行（CLI）两种使用方式，两者共用同一份本地数据。
