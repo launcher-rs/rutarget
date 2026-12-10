@@ -1713,24 +1713,20 @@ impl RutargetApp {
         cx.notify();
     }
 
-    /// 启动单项目清理：完成后定向重算该项目大小
+    /// 清理单个项目；完成后重算该项目大小。若清理前正在扫描，会先暂停并在清理后自动恢复扫描。
     fn start_clean(&mut self, ix: usize, level: CleanLevel, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(ix) else {
             return;
         };
         let path = row.info.path.clone();
         let name = row.info.name.clone();
-        // 扫描还在遍历 target 时清理，两者抢同一批文件：既慢，扫描结果也会失真。
-        // 这里先停掉扫描，清理完再让用户重新扫描（有缓存，重新扫描很快）。
-        let stopped = self.scanning;
-        if stopped {
+        // 扫描与清理会同时读写 target，可能竞争/导致结果失真；清理时先暂停扫描，完成后自动恢复。
+        let stopped_scan = self.scanning;
+        if stopped_scan {
             self.stop_scan(cx);
         }
-        self.status = if stopped {
-            format!(
-                "正在清理 {name} 的{}（已停止扫描，完成后请重新扫描）…",
-                level.label()
-            )
+        self.status = if stopped_scan {
+            format!("正在清理 {name} 的{}（已暂停扫描，完成后自动继续）…", level.label())
         } else {
             format!("正在清理 {name} 的{} ...", level.label())
         }
@@ -1749,24 +1745,30 @@ impl RutargetApp {
                 this.status = match result {
                     Ok(outcome) => {
                         let mut text = format!(
-                            "已释放 {}（{}），target 合计 {}",
+                            "已释放 {}（{}）· target 合计 {}",
                             format_size(outcome.freed),
                             level.label(),
                             format_size(total)
                         );
                         text.push_str(&format_clean_failures(&outcome.failures));
+                        if stopped_scan {
+                            text.push_str("；将自动继续扫描");
+                        }
                         text
                     }
                     Err(err) => format!("清理失败: {err}"),
                 }
                 .into();
                 this.apply_infos(infos, cx);
+                if stopped_scan && !this.scanning {
+                    this.start_scan(cx);
+                }
             })
             .ok();
         }));
     }
 
-    /// 批量清理勾选项：完成后定向重算这些项目
+    /// 批量清理勾选项目；完成后重算这些项目。若清理前正在扫描，会先暂停并在清理后自动恢复扫描。
     fn start_clean_selected(&mut self, level: CleanLevel, cx: &mut Context<Self>) {
         let targets: Vec<PathBuf> = self
             .rows
@@ -1779,13 +1781,13 @@ impl RutargetApp {
             cx.notify();
             return;
         }
-        let stopped = self.scanning;
-        if stopped {
+        let stopped_scan = self.scanning;
+        if stopped_scan {
             self.stop_scan(cx);
         }
-        self.status = if stopped {
+        self.status = if stopped_scan {
             format!(
-                "正在清理 {} 个项目的{}（已停止扫描，完成后请重新扫描）…",
+                "正在清理 {} 个项目的{}（已暂停扫描，完成后自动继续）…",
                 targets.len(),
                 level.label()
             )
@@ -1805,7 +1807,13 @@ impl RutargetApp {
                                 freed += outcome.freed;
                                 failures.extend(outcome.failures);
                             }
-                            Err(err) => eprintln!("清理 {} 失败: {err}", path.display()),
+                            Err(err) => {
+                                failures.push(rutarget_cleaner::CleanFailure {
+                                    path: path.clone(),
+                                    kind: rutarget_cleaner::FailureKind::Other,
+                                    message: err.to_string(),
+                                });
+                            }
                         }
                     }
                     let infos = Scanner::new().scan_projects(&targets);
@@ -1813,20 +1821,20 @@ impl RutargetApp {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                let mut text = format!(
-                    "批量清理完成，已释放 {}（{}）",
-                    format_size(freed),
-                    level.label()
-                );
+                let mut text = format!("已释放 {}（{}）", format_size(freed), level.label());
                 text.push_str(&format_clean_failures(&failures));
+                if stopped_scan {
+                    text.push_str("；将自动继续扫描");
+                }
                 this.status = text.into();
                 this.apply_infos(infos, cx);
+                if stopped_scan && !this.scanning {
+                    this.start_scan(cx);
+                }
             })
             .ok();
         }));
     }
-
-    /// 勾选/取消勾选某行
     fn toggle_selected(&mut self, ix: usize, on: bool, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.get_mut(ix) {
             row.selected = on;
