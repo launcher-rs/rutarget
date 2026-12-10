@@ -3008,10 +3008,10 @@ impl RutargetApp {
                     let this_sub = this.clone();
                     menu = menu.submenu_with_icon(
                         Some(IconName::Folder.into()),
-                        "已保存目录",
+                        "已保存目录（点击切换参与扫描）",
                         window,
                         cx,
-                        move |menu, window, cx| {
+                        move |menu, _window, _cx| {
                             let mut menu = menu.max_w(px(420.));
                             if known_sub.is_empty() {
                                 return menu.item(
@@ -3021,49 +3021,64 @@ impl RutargetApp {
                             }
                             for path in &known_sub {
                                 let checked = roots_sub.contains(path);
-                                let label = SharedString::from(path.to_string_lossy().into_owned());
-                                let path = path.clone();
-                                let this = this_sub.clone();
                                 let missing = !path.is_dir();
-                                let item_label = if missing {
+                                let label = if missing {
                                     SharedString::from(format!("{}  [失效]", path.to_string_lossy()))
                                 } else {
-                                    label.clone()
+                                    SharedString::from(path.to_string_lossy().into_owned())
                                 };
-                                menu = menu.submenu(
-                                    item_label,
-                                    window,
-                                    cx,
-                                    move |menu, _, _| {
-                                        let this_toggle = this.clone();
-                                        let this_remove = this.clone();
-                                        let path_toggle = path.clone();
-                                        let path_remove = path.clone();
-                                        menu.item(
-                                            PopupMenuItem::new(if checked { "取消参与扫描" } else { "参与扫描" })
-                                                .checked(checked)
-                                                .on_click(move |_, window, cx| {
-                                                    let this = this_toggle.clone();
-                                                    let path = path_toggle.clone();
-                                                    this.update(cx, |this, cx| {
-                                                        this.toggle_root(&path, window, cx);
-                                                    }).ok();
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new("移除该目录")
-                                                .icon(IconName::Delete)
-                                                .danger(true)
-                                                .on_click(move |_, window, cx| {
-                                                    let this = this_remove.clone();
-                                                    let path = path_remove.clone();
-                                                    this.update(cx, |this, cx| {
-                                                        this.remove_saved_root(&path, window, cx);
-                                                    }).ok();
-                                                }),
-                                        )
-                                    },
+                                let path = path.clone();
+                                let this = this_sub.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label).checked(checked).on_click(
+                                        move |_, window, cx| {
+                                            let path = path.clone();
+                                            let this = this.clone();
+                                            this.update(cx, |this, cx| {
+                                                this.toggle_root(&path, window, cx);
+                                            }).ok();
+                                        },
+                                    )
+                                );
+                            }
+                            menu
+                        },
+                    );
+
+                    let remove_this = this.clone();
+                    let known_for_remove = known.clone();
+                    menu = menu.submenu_with_icon(
+                        Some(IconName::Delete.into()),
+                        "移除指定目录",
+                        window,
+                        cx,
+                        move |menu, _window, _cx| {
+                            let mut menu = menu.max_w(px(420.));
+                            if known_for_remove.is_empty() {
+                                return menu.item(
+                                    PopupMenuItem::new("（暂无目录）")
+                                        .disabled(true),
+                                );
+                            }
+                            for path in &known_for_remove {
+                                let missing = !path.is_dir();
+                                let label = if missing {
+                                    SharedString::from(format!("移除：{}  [失效]", path.to_string_lossy()))
+                                } else {
+                                    SharedString::from(format!("移除：{}", path.to_string_lossy()))
+                                };
+                                let path = path.clone();
+                                let this = remove_this.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .icon(IconName::Delete)
+                                        .on_click(move |_, window, cx| {
+                                            let path = path.clone();
+                                            let this = this.clone();
+                                            this.update(cx, |this, cx| {
+                                                this.remove_saved_root(&path, window, cx);
+                                            }).ok();
+                                        }),
                                 );
                             }
                             menu
