@@ -35,6 +35,13 @@ rutarget-core = { path = "crates/rutarget-core" }
 rutarget-scanner = { path = "crates/rutarget-scanner" }
 rutarget-analyzer = { path = "crates/rutarget-analyzer" }
 rutarget-cleaner = { path = "crates/rutarget-cleaner" }
+rgpui-extra = "0.2"
+
+# 让 rgpui-extra 的 crates.io rgpui 依赖统一到主程序使用的 git 源，
+# 避免 crates.io 版与 git 版成为两个 crate、类型互不兼容。
+# git spec 必须与上面的 rgpui 依赖完全一致。
+[patch.crates-io]
+rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 
 # 开发 profile（rgpui dev serve 预检要求 inherits = "dev"）
 [profile.rgpui-hot]

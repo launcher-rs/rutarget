@@ -9,6 +9,10 @@ repository = "https://github.com/launcher-rs/rutarget"
 [dependencies]
 rgpui = { workspace = true, features = ["tokio"] }
 rgpui-platform.workspace = true
+# 更新组件：ui feature 提供更新对话框与状态栏进度模型；rgpui 版本与主程序统一。
+rgpui-extra = { workspace = true, features = ["ui"] }
+anyhow = "1"
+dirs = "5"
 rutarget-cleaner.workspace = true
 rutarget-core.workspace = true
 rutarget-scanner.workspace = true
