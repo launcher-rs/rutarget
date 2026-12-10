@@ -372,10 +372,8 @@ fn open_clear_history_dialog(this: WeakEntity<RutargetApp>, window: &mut Window,
     window.open_alert_dialog(cx, move |alert, _, _| {
         let this = this.clone();
         alert
-            .title(SharedString::from("清除扫描历史"))
-            .description(SharedString::from(
-                "将删除所有项目的大小历史快照，项目列表与扫描结果不受影响。",
-            ))
+            .title(SharedString::from("清空历史记录"))
+            .description(SharedString::from("将删除所有项目的大小历史记录。项目列表和目录配置不受影响。"))
             .button_props(
                 DialogButtonProps::default()
                     .ok_text("清除")
@@ -952,7 +950,7 @@ impl RutargetApp {
             });
             task.detach();
         }
-        self.status = "已清空扫描目录".into();
+        self.status = "已清空目录列表".into();
         cx.notify();
     }
 
@@ -2952,7 +2950,7 @@ impl RutargetApp {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("清空扫描目录")
+                            PopupMenuItem::new("清空目录列表")
                                 .icon(IconName::Delete)
                                 .danger(true)
                                 .disabled(!has_roots)
@@ -3039,7 +3037,7 @@ impl RutargetApp {
                     );
                     let this = this.clone();
                     menu.separator().item(
-                        PopupMenuItem::new("清除扫描历史…")
+                        PopupMenuItem::new("清空历史记录…")
                             .icon(IconName::Delete)
                             .danger(true)
                             .on_click(move |_, window, cx| {
