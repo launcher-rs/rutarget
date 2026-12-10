@@ -683,6 +683,9 @@ pub struct RutargetApp {
     scan_progress: Option<ProgressHandle>,
     /// Discovered project dirs streamed during scan (background writes, UI drains).
     scan_discovered_sink: Option<std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>>,
+
+    /// Project keys currently being cleaned; scan should skip them to avoid contention/stale overwrite.
+    scan_cleaning_keys: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// 体积缓存：浅层指纹未变的项目直接复用上次统计
     target_cache: TargetCache,
     /// 清理任务
@@ -847,6 +850,7 @@ impl RutargetApp {
             scan_tick_task: None,
             scan_progress: None,
             scan_discovered_sink: None,
+            scan_cleaning_keys: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             target_cache,
             clean_task: None,
             settings_task: None,
@@ -1287,6 +1291,7 @@ impl RutargetApp {
         let scan_depth = self.scan_depth;
         let discovered_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
         self.scan_discovered_sink = Some(discovered_sink.clone());
+        let cleaning_keys = self.scan_cleaning_keys.clone();
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             // ===== 阶段 1：发现项目（快），命中缓存的项目立即得到完整体积 =====
             let discover_cancel = cancel.clone();
@@ -1419,11 +1424,17 @@ impl RutargetApp {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let chunk: Vec<PathBuf> = missed_dirs[chunk_start..]
+                let mut chunk: Vec<PathBuf> = missed_dirs[chunk_start..]
                     .iter()
                     .take(batch_size)
                     .cloned()
                     .collect();
+                if let Ok(g) = cleaning_keys.lock() {
+                    chunk.retain(|p| !g.contains(&project_key(p)));
+                }
+                if chunk.is_empty() {
+                    continue;
+                }
                 {
                     let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                     p.current = chunk
@@ -1442,7 +1453,11 @@ impl RutargetApp {
                 // 不能用 missed_dirs 的下标：阶段 1 已排序，且缓存命中行排在占位行之前。
                 let mut patches: Vec<(String, ProjectInfo)> = Vec::new();
                 let mut entries: Vec<(String, rutarget_core::TargetCacheEntry)> = Vec::new();
+                let cleaning_snapshot = cleaning_keys.lock().ok().map(|g| g.clone());
                 for (info, entry, key) in results.into_iter().flatten() {
+                    if cleaning_snapshot.as_ref().is_some_and(|g| g.contains(&key)) {
+                        continue;
+                    }
                     patches.push((key.clone(), info));
                     entries.push((key, entry));
                 }
@@ -1713,25 +1728,20 @@ impl RutargetApp {
         cx.notify();
     }
 
-    /// 清理单个项目；完成后重算该项目大小。若清理前正在扫描，会先暂停并在清理后自动恢复扫描。
+    /// 清理单个项目；完成后重算该项目大小。扫描中也可清理：扫描会跳过正在清理的项目，避免竞争。
     fn start_clean(&mut self, ix: usize, level: CleanLevel, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(ix) else {
             return;
         };
         let path = row.info.path.clone();
         let name = row.info.name.clone();
-        // 扫描与清理会同时读写 target，可能竞争/导致结果失真；清理时先暂停扫描，完成后自动恢复。
-        let stopped_scan = self.scanning;
-        if stopped_scan {
-            self.stop_scan(cx);
+        let key = project_key(&path);
+        if let Ok(mut g) = self.scan_cleaning_keys.lock() {
+            g.insert(key.clone());
         }
-        self.status = if stopped_scan {
-            format!("正在清理 {name} 的{}（已暂停扫描，完成后自动继续）…", level.label())
-        } else {
-            format!("正在清理 {name} 的{} ...", level.label())
-        }
-        .into();
+        self.status = format!("正在清理 {name} 的{} ...", level.label()).into();
         cx.notify();
+        let cleaning_keys = self.scan_cleaning_keys.clone();
         self.clean_task = Some(cx.spawn(async move |this, cx| {
             let (result, infos) = cx
                 .background_spawn(async move {
@@ -1740,6 +1750,9 @@ impl RutargetApp {
                     (result, infos)
                 })
                 .await;
+            if let Ok(mut g) = cleaning_keys.lock() {
+                g.remove(&key);
+            }
             this.update(cx, |this, cx| {
                 let total: u64 = this.rows.iter().map(|r| r.info.target_size).sum();
                 this.status = match result {
@@ -1751,24 +1764,18 @@ impl RutargetApp {
                             format_size(total)
                         );
                         text.push_str(&format_clean_failures(&outcome.failures));
-                        if stopped_scan {
-                            text.push_str("；将自动继续扫描");
-                        }
                         text
                     }
                     Err(err) => format!("清理失败: {err}"),
                 }
                 .into();
                 this.apply_infos(infos, cx);
-                if stopped_scan && !this.scanning {
-                    this.start_scan(cx);
-                }
             })
             .ok();
         }));
     }
 
-    /// 批量清理勾选项目；完成后重算这些项目。若清理前正在扫描，会先暂停并在清理后自动恢复扫描。
+    /// 批量清理勾选项目；完成后重算这些项目。扫描中也可清理：扫描会跳过正在清理的项目，避免竞争。
     fn start_clean_selected(&mut self, level: CleanLevel, cx: &mut Context<Self>) {
         let targets: Vec<PathBuf> = self
             .rows
@@ -1781,21 +1788,15 @@ impl RutargetApp {
             cx.notify();
             return;
         }
-        let stopped_scan = self.scanning;
-        if stopped_scan {
-            self.stop_scan(cx);
+        let keys: Vec<String> = targets.iter().map(|p| project_key(p)).collect();
+        if let Ok(mut g) = self.scan_cleaning_keys.lock() {
+            for k in &keys {
+                g.insert(k.clone());
+            }
         }
-        self.status = if stopped_scan {
-            format!(
-                "正在清理 {} 个项目的{}（已暂停扫描，完成后自动继续）…",
-                targets.len(),
-                level.label()
-            )
-        } else {
-            format!("正在清理 {} 个项目的{} ...", targets.len(), level.label())
-        }
-        .into();
+        self.status = format!("正在清理 {} 个项目的{} ...", targets.len(), level.label()).into();
         cx.notify();
+        let cleaning_keys = self.scan_cleaning_keys.clone();
         self.clean_task = Some(cx.spawn(async move |this, cx| {
             let (freed, failures, infos) = cx
                 .background_spawn(async move {
@@ -1820,17 +1821,16 @@ impl RutargetApp {
                     (freed, failures, infos)
                 })
                 .await;
+            if let Ok(mut g) = cleaning_keys.lock() {
+                for k in &keys {
+                    g.remove(k);
+                }
+            }
             this.update(cx, |this, cx| {
                 let mut text = format!("已释放 {}（{}）", format_size(freed), level.label());
                 text.push_str(&format_clean_failures(&failures));
-                if stopped_scan {
-                    text.push_str("；将自动继续扫描");
-                }
                 this.status = text.into();
                 this.apply_infos(infos, cx);
-                if stopped_scan && !this.scanning {
-                    this.start_scan(cx);
-                }
             })
             .ok();
         }));
