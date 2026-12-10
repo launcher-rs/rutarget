@@ -934,6 +934,60 @@ impl RutargetApp {
     }
 
     /// 清空扫描根目录（保留已保存列表）
+    /// Remove one saved directory from both active roots and known list.
+    fn remove_saved_root(&mut self, path: &std::path::Path, _window: &mut Window, cx: &mut Context<Self>) {
+        self.roots.retain(|p| p != path);
+        self.known_roots.retain(|p| p != path);
+        let roots = self.roots.clone();
+        self.rows.retain(|r| root_index_of(&roots, &r.info.path).is_some());
+        if self.detail_ix.unwrap_or(0) >= self.rows.len() {
+            self.detail_ix = if self.rows.is_empty() { None } else { Some(0) };
+        }
+        self.persist_known_roots(cx);
+        if let Some(store) = self.store.clone() {
+            let root_str = join_roots(&self.roots);
+            let known_str = join_roots(&self.known_roots);
+            let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                store.set_setting("scan_root", &root_str).await?;
+                store.set_setting("known_roots", &known_str).await?;
+                Ok(())
+            });
+            task.detach();
+        }
+        self.status = format!("已移除目录 {}", path.display()).into();
+        cx.notify();
+    }
+
+    /// Remove saved directories that no longer exist.
+    fn remove_missing_roots(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.known_roots.len();
+        self.known_roots.retain(|p| p.is_dir());
+        self.roots.retain(|p| p.is_dir());
+        let removed = before.saturating_sub(self.known_roots.len());
+        let roots = self.roots.clone();
+        self.rows.retain(|r| root_index_of(&roots, &r.info.path).is_some());
+        if self.detail_ix.unwrap_or(0) >= self.rows.len() {
+            self.detail_ix = if self.rows.is_empty() { None } else { Some(0) };
+        }
+        self.persist_known_roots(cx);
+        if let Some(store) = self.store.clone() {
+            let root_str = join_roots(&self.roots);
+            let known_str = join_roots(&self.known_roots);
+            let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                store.set_setting("scan_root", &root_str).await?;
+                store.set_setting("known_roots", &known_str).await?;
+                Ok(())
+            });
+            task.detach();
+        }
+        self.status = if removed == 0 {
+            "没有失效目录".into()
+        } else {
+            format!("已移除 {} 个失效目录", removed).into()
+        };
+        cx.notify();
+    }
+
     fn clear_roots(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.scanning {
             self.stop_scan(cx);
@@ -2954,14 +3008,14 @@ impl RutargetApp {
                     let this_sub = this.clone();
                     menu = menu.submenu_with_icon(
                         Some(IconName::Folder.into()),
-                        "已保存的目录",
+                        "已保存目录",
                         window,
                         cx,
-                        move |menu, _, _| {
+                        move |menu, window, cx| {
                             let mut menu = menu.max_w(px(420.));
                             if known_sub.is_empty() {
                                 return menu.item(
-                                    PopupMenuItem::new("（暂无，先用「选择文件夹…」添加）")
+                                    PopupMenuItem::new("（暂无目录）")
                                         .disabled(true),
                                 );
                             }
@@ -2970,23 +3024,52 @@ impl RutargetApp {
                                 let label = SharedString::from(path.to_string_lossy().into_owned());
                                 let path = path.clone();
                                 let this = this_sub.clone();
-                                menu =
-                                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                                        move |_, window, cx| {
-                                            let path = path.clone();
-                                            let this = this.clone();
-                                            this.update(cx, |this, cx| {
-                                                this.toggle_root(&path, window, cx);
-                                            })
-                                            .ok();
-                                        },
-                                    ));
+                                let missing = !path.is_dir();
+                                let item_label = if missing {
+                                    SharedString::from(format!("{}  [失效]", path.to_string_lossy()))
+                                } else {
+                                    label.clone()
+                                };
+                                menu = menu.submenu(
+                                    item_label,
+                                    window,
+                                    cx,
+                                    move |menu, _, _| {
+                                        let this_toggle = this.clone();
+                                        let this_remove = this.clone();
+                                        let path_toggle = path.clone();
+                                        let path_remove = path.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(if checked { "取消参与扫描" } else { "参与扫描" })
+                                                .checked(checked)
+                                                .on_click(move |_, window, cx| {
+                                                    let this = this_toggle.clone();
+                                                    let path = path_toggle.clone();
+                                                    this.update(cx, |this, cx| {
+                                                        this.toggle_root(&path, window, cx);
+                                                    }).ok();
+                                                }),
+                                        )
+                                        .separator()
+                                        .item(
+                                            PopupMenuItem::new("移除该目录")
+                                                .icon(IconName::Delete)
+                                                .danger(true)
+                                                .on_click(move |_, window, cx| {
+                                                    let this = this_remove.clone();
+                                                    let path = path_remove.clone();
+                                                    this.update(cx, |this, cx| {
+                                                        this.remove_saved_root(&path, window, cx);
+                                                    }).ok();
+                                                }),
+                                        )
+                                    },
+                                );
                             }
                             menu
                         },
                     );
 
-                    // 子菜单：项目发现深度（默认 3 层，避免冷缓存下扫描整棵目录树）
                     let depth_this = this.clone();
                     menu = menu.submenu_with_icon(
                         Some(IconName::FolderClosed.into()),
@@ -3042,6 +3125,21 @@ impl RutargetApp {
                                         let this = this.clone();
                                         this.update(cx, |this, cx| {
                                             this.clear_roots(window, cx);
+                                        })
+                                        .ok();
+                                    }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("移除失效目录")
+                                .icon(IconName::Delete)
+                                .disabled(!has_roots)
+                                .on_click({
+                                    let this = this.clone();
+                                    move |_, window, cx| {
+                                        let this = this.clone();
+                                        this.update(cx, |this, cx| {
+                                            this.remove_missing_roots(window, cx);
                                         })
                                         .ok();
                                     }
