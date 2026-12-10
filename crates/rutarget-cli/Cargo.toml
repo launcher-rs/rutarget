@@ -5,7 +5,7 @@ edition.workspace = true
 description = "rutarget 命令行：扫描、列出、清理 Rust target 目录"
 
 [[bin]]
-name = "rutarget"
+name = "rutarget-cli"
 path = "src/main.rs"
 
 [dependencies]
