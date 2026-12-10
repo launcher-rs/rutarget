@@ -1512,8 +1512,10 @@ impl RutargetApp {
             .ok();
 
             // ===== 阶段 2：只对缓存未命中的项目做深度统计，逐批上报进度 =====
-            // 逐个统计：单个超大 target 不会拖住整批，完成一个就刷新一个并落盘缓存
-            let batch_size = 4usize;
+            // 逐个统计：单个超大 target 不会拖住整批，完成一个就刷新一个并落盘缓存。
+            // 批大小保持 1——冷盘上大 target 首次遍历可能耗时数十秒，若多项目并行，
+            // 进度要等整批完成才更新、且「当前项目」只显示首个，用户会误以为卡死。
+            let batch_size = 1usize;
             let mut updated_cache = cache;
             let mut done_count = 0usize;
             let mut batches_since_save = 0usize;
