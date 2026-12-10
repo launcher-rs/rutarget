@@ -2,7 +2,9 @@
 name = "rutarget-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "rutarget 命令行：扫描、列出、清理 Rust target 目录"
+repository = "https://github.com/launcher-rs/rutarget"
 
 [[bin]]
 name = "rutarget-cli"

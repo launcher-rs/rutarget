@@ -2,7 +2,9 @@
 name = "rutarget-analyzer"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "rutarget 分析器：target 目录空间分解"
+repository = "https://github.com/launcher-rs/rutarget"
 
 [dependencies]
 rutarget-core.workspace = true

@@ -1,82 +1,94 @@
 # rutarget
 
-Rust `target` 目录管理器。扫描磁盘上的 Rust 项目，统计 `target` 目录占用空间并按构建产物分解，支持安全清理与大小历史追踪。提供图形界面（GPUI）和命令行两种使用方式。
+Rust 	arget 目录清理工具：扫描指定目录下的 Rust 项目，统计 	arget 目录空间占用并提供分解视图，支持安全清理与历史趋势查看。
+
+提供图形界面（GUI）和命令行（CLI）两种使用方式。
 
 ## 功能
 
-- **项目扫描**：遍历指定根目录，发现含 `Cargo.toml` 的项目，自动去重 workspace 成员；扫描支持随时停止，且做了磁盘 I/O 降载，避免拖慢系统。
-- **空间分解**：把 `target` 拆解为 debug / release / `incremental` / `deps` / `build` 等部分，定位空间大头。
-- **安全清理**：按级别只删除构建产物，永不触碰源码。四级由轻到重：`incremental` 缓存 → debug → release → 全部（`cargo clean`）。
-- **历史追踪**：每次扫描记录大小快照，可查看各项目 target 大小的变化趋势。
-- **图形界面**：自绘标题栏、项目列表表头点击排序、按根目录分页签、勾选批量清理、扫描进度与停止按钮、应用图标。
+- **项目扫描**：递归发现包含 Cargo.toml 的项目，自动过滤 workspace 成员；扫描过程中实时显示已发现项目与统计进度。
+- **空间分解**：按 profile / incremental / deps / uild 等维度展示 	arget 占用；支持多个 target 目录（如 	arget、	arget-fresh）分开展示。
+- **安全清理**：只清理构建产物，不触碰源码。支持按 incremental / debug / 
+elease / 全部（cargo clean）清理；遇到被占用文件会尽量跳过并给出失败项。
+- **历史记录**：记录扫描后的大小快照，可查看项目 target 体积变化。
+- **图形界面**：项目列表、排序、目录管理、批量选择、清理状态提示等。
 
-## 工作区结构
+## 项目结构
 
 | crate | 说明 |
 | --- | --- |
-| `rutarget-core` | 数据模型、目录遍历与大小统计、历史存储（toasty/turso）、取消令牌、格式化工具 |
-| `rutarget-scanner` | 项目发现（含 workspace 去重）、并行扫描调度 |
-| `rutarget-analyzer` | `target` 目录按 profile 的空间分解 |
-| `rutarget-cleaner` | 分级安全清理 |
-| `rutarget-cli` | 命令行入口（`list` / `scan` / `clean` / `history`） |
-| `rutarget` | GPUI 桌面界面（可执行文件名 `rutarget`） |
+| 
+utarget-core | 核心模型、目录识别、大小统计、历史存储、取消与进度等基础能力 |
+| 
+utarget-scanner | 项目发现（含 workspace 过滤）与扫描调度 |
+| 
+utarget-analyzer | 	arget 目录空间分解 |
+| 
+utarget-cleaner | 分级清理逻辑 |
+| 
+utarget-cli | 命令行入口（list / scan / clean / history） |
+| 
+utarget | GUI 应用 |
 
-## 依赖
+## 构建
 
-- Rust edition 2024，依赖见 `Cargo.toml`（clap、tokio、walkdir、toasty、chrono 等，均来自 crates.io）。
-- **GUI 依赖 rgpui 1.9.0（eat/1.9.0 分支）**：
+依赖：Rust（edition 2024）。
 
-  `	oml
-  rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-  rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-  `
+GUI 依赖 
+gpui（通过 Git 依赖获取）：
 
-  命令行部分（
-utarget-cli）不依赖 rgpui，可独立构建。
+`	oml
+rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+`
 
-## 构建与运行
+构建与运行：
 
-```bash
-# 图形界面
+`ash
+# GUI
 cargo build -p rutarget
 cargo run -p rutarget
 
-# 命令行
+# CLI
 cargo build -p rutarget-cli
 cargo run -p rutarget-cli -- --help
-```
+`
 
-配置文件中的 `[profile.rgpui-hot]` 用于配合 rgpui 的热更新开发流程。
+## CLI 用法
 
-## 命令行用法
+`ash
+# 列出已扫描记录的项目
+rutarget-cli list
 
-```bash
-# 列出最近一次扫描入库的项目
-rutarget list
+# 扫描目录（可传多个目录，默认当前目录）
+rutarget-cli scan ~/work ~/repos
 
-# 扫描目录（可多个，默认当前目录）并入库
-rutarget scan ~/work ~/repos
+# 查看某个项目的历史记录（可按名称或项目路径）
+rutarget-cli history my-project --limit 20
 
-# 查看某项目 target 大小历史（按项目名或路径，--limit 控制条数）
-rutarget history my-project --limit 20
-
-# 清理（默认只清 incremental 缓存，最安全）
-rutarget clean my-project
+# 清理（默认清理 incremental，较安全）
+rutarget-cli clean my-project
 
 # 指定清理级别
-rutarget clean my-project --debug
-rutarget clean my-project --release
-rutarget clean my-project --all        # 等价 cargo clean
-```
+rutarget-cli clean my-project --debug
+rutarget-cli clean my-project --release
+rutarget-cli clean my-project --all        # 等价于 cargo clean
+`
 
-`list` / `history` / `clean` 中的项目既可按名字（需唯一，大小写不敏感）指定，也可直接传项目根目录路径。
+list / history / clean 中的项目参数支持项目名（唯一时可模糊匹配）或项目目录路径。
 
 ## 数据存储
 
-扫描历史存放在平台数据目录下的 `rutarget/rutarget.db`（如 Windows 为 `%APPDATA%\rutarget\rutarget.db`）。GUI 与 CLI 共用同一份数据。
+扫描历史与设置存储在平台数据目录下的 
+utarget/rutarget.db（Windows 通常为 %APPDATA%\rutarget\rutarget.db）。GUI 与 CLI 共用同一份数据。
 
-## 测试
+## 开发与测试
 
-```bash
+`ash
+cargo check --workspace
 cargo test --workspace
-```
+`
+
+## 许可证
+
+[MIT](./LICENSE)

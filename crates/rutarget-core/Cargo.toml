@@ -2,7 +2,9 @@
 name = "rutarget-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "rutarget 核心：数据模型、Analyzer trait、历史存储"
+repository = "https://github.com/launcher-rs/rutarget"
 
 [dependencies]
 chrono.workspace = true

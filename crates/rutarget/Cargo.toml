@@ -2,7 +2,9 @@
 name = "rutarget"
 version.workspace = true
 edition.workspace = true
-description = "rutarget 图形界面（rgpui 1.9.0，支持热更新）"
+license.workspace = true
+description = "rutarget 图形界面"
+repository = "https://github.com/launcher-rs/rutarget"
 
 [dependencies]
 rgpui = { workspace = true, features = ["tokio"] }
@@ -16,5 +18,5 @@ embed-resource = "3"
 
 [features]
 default = []
-# 热更新：透传给 rgpui 核心，配合 `rgpui dev serve --profile rgpui-hot` 使用
+# 热更新：透传 rgpui 的子模块，配合 rgpui dev serve --profile rgpui-hot 使用
 hot-reload = ["rgpui/hot-reload"]

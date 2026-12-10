@@ -2,7 +2,9 @@
 name = "rutarget-scanner"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "rutarget 扫描器：发现 Rust 项目并批量分析"
+repository = "https://github.com/launcher-rs/rutarget"
 
 [dependencies]
 rutarget-analyzer.workspace = true
