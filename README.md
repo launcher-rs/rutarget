@@ -12,6 +12,7 @@ Rust `target` 目录管理器。扫描磁盘上的 Rust 项目，统计 `target`
 - **安全清理**：按级别只删除构建产物，永不触碰源码。四级由轻到重：`incremental` 缓存 → debug → release → 全部（`cargo clean`）。遇到被占用文件会尽量跳过并汇总失败原因；清理前检测正在运行的程序并给出提醒。
 - **历史追踪**：每次扫描记录大小快照，可查看各项目 target 大小的变化趋势；相同数据不会重复入库。
 - **图形界面**：自绘标题栏、项目列表表头点击排序、按根目录分页签（可拖拽排序）、勾选批量清理、数据状态标记与悬停解释、扫描详情面板、停止按钮、应用图标。
+- **应用内升级**：视图菜单「检查更新」从 GitHub Releases 拉取新版本，展示更新说明、下载进度，确认后自动替换并重启；下载过的版本会暂存，点「稍后」后可免重复下载直接安装。
 
 ## 工作区结构
 
@@ -35,6 +36,7 @@ Rust `target` 目录管理器。扫描磁盘上的 Rust 项目，统计 `target`
   ```
 
   命令行部分（`rutarget-cli`）不依赖 rgpui，可独立构建，无需拉取该仓库。
+- 应用内升级使用 [rgpui-extra](https://github.com/launcher-rs/rgpui-extra) 的 `0.2` 版本（`updater` 组件）。由于它自身依赖 crates.io 上的 rgpui，仓库通过 `[patch.crates-io]` 把 rgpui 统一到上面的 Git 源，避免混入两套不兼容的类型。
 
 ## 构建与运行
 
@@ -84,6 +86,15 @@ cargo test --workspace
 ```
 
 目录大小扫描方法的对比与手工基准测试见 [`docs/size-scan-benchmark.md`](./docs/size-scan-benchmark.md)。
+
+## 持续集成与发布
+
+`.github/workflows/` 下有两条工作流：
+
+- **ci.yml**：push 到 `main`、PR 或手动触发时，在 Linux 上跑格式检查、`cargo clippy --workspace --all-targets -- -D warnings` 和全量单元测试。
+- **release.yml**：推 `v*` 标签发布正式版本，或手动触发滚动 `latest` 构建。三平台（Windows / Linux / macOS）各产出一个解压即用的压缩包， Windows 为主力验证平台。应用内「检查更新」正是从这些 Release 资产按平台拉取更新包。
+
+发布正式版本时，先同步更新工作区版本号（含 `Cargo.lock`）再打 `v<版本号>` 标签；工作流会校验标签与 `Cargo.toml` 版本一致，避免发出版本号对不上的包。
 
 ## 许可证
 
