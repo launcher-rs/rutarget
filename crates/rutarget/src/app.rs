@@ -1195,8 +1195,11 @@ impl RutargetApp {
             });
             changed = true;
         }
-        if changed && self.detail_ix.is_none() && !self.rows.is_empty() {
-            self.detail_ix = Some(0);
+        if changed {
+            self.sort_rows();
+            if self.detail_ix.is_none() && !self.rows.is_empty() {
+                self.detail_ix = Some(0);
+            }
         }
     }
 
@@ -1412,11 +1415,12 @@ impl RutargetApp {
                     });
                 }
                 this.rows = rows;
-                // Keep order stable during scanning to avoid list jumping; final sort happens on completion.
-                if missed_n == 0 {
-                    this.sort_rows();
-                }
-                this.detail_ix = this.rows.first().map(|_| 0);
+                // Preserve user's selected sort (including when showing cached rows during scan).
+                this.sort_rows();
+                this.detail_ix = this
+                    .detail_ix
+                    .and_then(|ix| this.rows.get(ix).map(|_| ix))
+                    .or_else(|| this.rows.first().map(|_| 0));
                 this.reset_detail_scroll();
                 if missed_n == 0 {
                     // 全部命中缓存：直接收尾
