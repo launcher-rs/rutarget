@@ -3,12 +3,9 @@
 //! 「项目」= 含 Cargo.toml 的目录。workspace 成员（自身无 target 目录、
 //! 祖先已有项目目录）不单独列出，其磁盘占用归属 workspace 根的 target。
 
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use walkdir::WalkDir;
 
 use rutarget_analyzer::{TargetAnalyzer, cache_entry_from, project_info_from_cache};
 use rutarget_core::fsutil::project_key;
@@ -120,18 +117,28 @@ impl Scanner {
     ///
     /// 发现结果按去重 key 排序稳定，供 UI 先填充列表。
     pub fn discover_roots(&self, roots: &[PathBuf], cancel: &CancelToken) -> Vec<PathBuf> {
-        self.discover_impl(roots, cancel, None)
+        self.discover_impl(roots, cancel, None, None)
     }
 
-    /// 带实时进度的发现：边遍历边把「已遍历条目 / 当前目录 / 已发现项目」写入
-    /// `progress`，让 UI 在阶段 1 就能看到进展，而不是长时间停在 0。
+    /// 带实时进度的发现：边遍历边把“已遍历目录 / 当前目录 / 已发现项目数”写入进度。
     pub fn discover_roots_with_progress(
         &self,
         roots: &[PathBuf],
         cancel: &CancelToken,
         progress: &ProgressHandle,
     ) -> Vec<PathBuf> {
-        self.discover_impl(roots, cancel, Some(progress))
+        self.discover_impl(roots, cancel, Some(progress), None)
+    }
+
+    /// 带实时进度 + 实时回传发现结果的发现：每发现一个项目目录就写入 sink，供 UI 立即展示。
+    pub fn discover_roots_streaming(
+        &self,
+        roots: &[PathBuf],
+        cancel: &CancelToken,
+        progress: &ProgressHandle,
+        sink: &std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    ) -> Vec<PathBuf> {
+        self.discover_impl(roots, cancel, Some(progress), Some(sink))
     }
 
     fn discover_impl(
@@ -139,41 +146,37 @@ impl Scanner {
         roots: &[PathBuf],
         cancel: &CancelToken,
         progress: Option<&ProgressHandle>,
+        sink: Option<&std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>>,
     ) -> Vec<PathBuf> {
-        let mut seen = HashSet::new();
-        let mut dirs = Vec::new();
+        let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+        let out = std::sync::Mutex::new(Vec::<PathBuf>::new());
+
         for root in roots {
             if cancel.is_cancelled() {
                 break;
             }
-            // 更新当前正在遍历的根目录名，让用户知道在动
             if let Some(p) = progress {
-                let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
-                g.current_dir = root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .or_else(|| Some(root.to_string_lossy().into_owned()));
-            }
-            for dir in self.find_projects_impl(root, cancel, progress) {
-                if seen.insert(project_key(&dir)) {
-                    dirs.push(dir);
-                    if let Some(p) = progress {
-                        let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
-                        g.discovered = dirs.len();
-                    }
+                if let Ok(mut g) = p.lock() {
+                    g.current_dir = root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .or_else(|| Some(root.to_string_lossy().into_owned()));
                 }
             }
+            self.find_projects_impl(root, cancel, progress, &seen, &out, sink);
         }
+
         if let Some(p) = progress {
-            let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
-            g.current_dir = None;
+            if let Ok(mut g) = p.lock() {
+                g.current_dir = None;
+                g.discovered = out.lock().map(|o| o.len()).unwrap_or(g.discovered);
+            }
         }
-        dirs
+
+        let dirs = out.into_inner().unwrap_or_else(|e| e.into_inner());
+        filter_workspace_members(dirs)
     }
 
-    /// 阶段 1 的单个项目准备：读取浅层指纹，命中缓存则直接产出结果。
-    ///
-    /// `cached` 为 `Some` 表示命中（可立即显示，无需阶段 2）；`None` 表示需要深度统计。
     pub fn prepare_project(&self, dir: &Path, cache: &TargetCache) -> PreparedProject {
         let name = dir
             .file_name()
@@ -292,8 +295,13 @@ impl Scanner {
     }
 
     /// 可取消的项目发现
+    /// Find projects with cancellation support.
     pub fn find_projects_with_cancel(&self, root: &Path, cancel: &CancelToken) -> Vec<PathBuf> {
-        self.find_projects_impl(root, cancel, None)
+        let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+        let out = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        self.find_projects_impl(root, cancel, None, &seen, &out, None);
+        let dirs = out.into_inner().unwrap_or_else(|e| e.into_inner());
+        filter_workspace_members(dirs)
     }
 
     fn find_projects_impl(
@@ -301,56 +309,92 @@ impl Scanner {
         root: &Path,
         cancel: &CancelToken,
         progress: Option<&ProgressHandle>,
-    ) -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        // 大目录树顺序遍历时周期性让出时间片，避免系统其他程序被拖慢
-        let visited = Cell::new(0usize);
-        for entry in WalkDir::new(root)
-            .max_depth(self.max_depth)
-            .into_iter()
-            .filter_entry(|e| {
-                let n = visited.get() + 1;
-                visited.set(n);
-                if n.is_multiple_of(200) {
-                    std::thread::sleep(Duration::from_millis(1));
-                    if let Some(p) = progress {
-                        let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
-                        g.visited = n;
-                    }
-                }
-                !is_skipped(e)
-            })
-            .flatten()
-        {
-            if cancel.is_cancelled() {
+        seen: &std::sync::Mutex<std::collections::HashSet<String>>,
+        out: &std::sync::Mutex<Vec<PathBuf>>,
+        sink: Option<&std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>>,
+    ) {
+        let visited = std::sync::atomic::AtomicUsize::new(0);
+        let visited_ref = &visited;
+        let progress_ref = progress;
+        let cancel_ref = cancel;
+
+        let walker = ignore::WalkBuilder::new(root)
+            .max_depth(Some(self.max_depth))
+            .hidden(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
+            .follow_links(false)
+            .filter_entry(|e| !is_skipped_path(e.depth(), e.file_name()))
+            .build();
+
+        for entry in walker.flatten() {
+            if cancel_ref.is_cancelled() {
                 break;
             }
-            if entry.file_type().is_dir() && entry.path().join("Cargo.toml").is_file() {
-                if let Some(p) = progress {
-                    let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
-                    g.current_dir = entry
-                        .file_name()
-                        .to_string_lossy()
-                        .into_owned()
-                        .into();
+            let n = visited_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n % 1000 == 0 {
+                if let Some(p) = progress_ref {
+                    if let Ok(mut g) = p.lock() {
+                        g.visited += 1000;
+                        g.current_dir = entry.file_name().to_str().map(|s| s.to_owned());
+                    }
                 }
-                found.push(entry.path().to_path_buf());
+            }
+
+            let Some(ft) = entry.file_type() else { continue; };
+            if !ft.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if path.join("Cargo.toml").is_file() {
+                let dir = path.to_path_buf();
+                let key = project_key(&dir);
+                let mut seen_g = seen.lock().unwrap_or_else(|e| e.into_inner());
+                if !seen_g.insert(key) {
+                    continue;
+                }
+                drop(seen_g);
+
+                if let Some(sink) = sink {
+                    if let Ok(mut q) = sink.lock() {
+                        q.push(dir.clone());
+                    }
+                }
+                if let Ok(mut o) = out.lock() {
+                    o.push(dir.clone());
+                    if let Some(p) = progress_ref {
+                        if let Ok(mut g) = p.lock() {
+                            g.discovered = o.len();
+                            g.current_dir = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                        }
+                    }
+                } else {
+                    if let Some(p) = progress_ref {
+                        if let Ok(mut g) = p.lock() {
+                            g.current_dir = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                        }
+                    }
+                }
             }
         }
+
         if let Some(p) = progress {
-            let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
-            g.visited = visited.get();
+            if let Ok(mut g) = p.lock() {
+                let n = visited.load(std::sync::atomic::Ordering::Relaxed);
+                g.visited += n % 1000;
+            }
         }
-        filter_workspace_members(found)
     }
 }
 
 /// 是否跳过该目录（根目录本身不跳）
-fn is_skipped(entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 {
+fn is_skipped_path(depth: usize, name: &std::ffi::OsStr) -> bool {
+    if depth == 0 {
         return false;
     }
-    let name = entry.file_name().to_string_lossy();
+    let name = name.to_string_lossy();
     SKIP_DIRS.contains(&name.as_ref())
 }
 

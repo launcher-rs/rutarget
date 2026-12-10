@@ -652,6 +652,8 @@ pub struct RutargetApp {
     scan_tick_task: Option<Task<()>>,
     /// 扫描进度共享句柄（后台写入、UI 读取，供详情面板展示）
     scan_progress: Option<ProgressHandle>,
+    /// Discovered project dirs streamed during scan (background writes, UI drains).
+    scan_discovered_sink: Option<std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>>,
     /// 体积缓存：浅层指纹未变的项目直接复用上次统计
     target_cache: TargetCache,
     /// 清理任务
@@ -815,6 +817,7 @@ impl RutargetApp {
             scan_task: None,
             scan_tick_task: None,
             scan_progress: None,
+            scan_discovered_sink: None,
             target_cache,
             clean_task: None,
             settings_task: None,
@@ -1029,6 +1032,43 @@ impl RutargetApp {
     }
 
     /// 启动后台扫描：完成后刷新列表并写入历史
+    fn drain_discovered_sink(&mut self) {
+        let Some(sink) = &self.scan_discovered_sink else { return; };
+        let drained: Vec<PathBuf> = {
+            let Ok(mut g) = sink.lock() else { return; };
+            if g.is_empty() { return; }
+            std::mem::take(&mut *g)
+        };
+        let mut changed = false;
+        for dir in drained {
+            let key = project_key(&dir);
+            if self.rows.iter().any(|r| project_key(&r.info.path) == key) {
+                continue;
+            }
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            self.rows.push(ProjectRow {
+                info: ProjectInfo {
+                    name,
+                    path: dir,
+                    target_dir: None,
+                    target_dirs: Vec::new(),
+                    target_size: 0,
+                    breakdown: None,
+                    last_build: None,
+                },
+                selected: false,
+                source: DataState::Pending,
+            });
+            changed = true;
+        }
+        if changed && self.detail_ix.is_none() && !self.rows.is_empty() {
+            self.detail_ix = Some(0);
+        }
+    }
+
     fn start_scan(&mut self, cx: &mut Context<Self>) {
         if self.scanning {
             // 扫描中新增根目录：记下，等本轮结束后补扫
@@ -1094,6 +1134,27 @@ impl RutargetApp {
                 let alive = this
                     .update(cx, |this, cx| {
                         if this.scanning {
+                            this.drain_discovered_sink();
+                            if let Some(progress) = &this.scan_progress {
+                                if let Ok(g) = progress.lock() {
+                                    match g.phase {
+                                        ScanPhase::Discovering => {
+                                            this.status = format!("正在发现项目… 已发现 {} 个", g.discovered).into();
+                                        }
+                                        ScanPhase::Analyzing => {
+                                            let total = g.pending;
+                                            let done = g.done.min(total);
+                                            let name = g.current.as_deref().unwrap_or("");
+                                            if name.is_empty() {
+                                                this.status = format!("正在统计 target 大小… {}/{}", done, total).into();
+                                            } else {
+                                                this.status = format!("正在统计 target 大小… {}/{} ({})", done, total, name).into();
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             cx.notify();
                             true
                         } else {
@@ -1109,17 +1170,20 @@ impl RutargetApp {
 
         let cache = self.target_cache.clone();
         let scan_depth = self.scan_depth;
+        let discovered_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        self.scan_discovered_sink = Some(discovered_sink.clone());
         self.scan_task = Some(cx.spawn(async move |this, cx| {
-            // ===== 阶段 1：发现项目（快），命中缓存的项目立即得到完整体积 =====
+            // Stage 1: discover projects and stream them to UI in real time.
             let discover_cancel = cancel.clone();
             let discover_progress = progress.clone();
+            let discover_sink = discovered_sink.clone();
             let dirs = cx
                 .background_spawn({
                     let c = discover_cancel.clone();
                     async move {
                         let mut scanner = Scanner::new();
                         scanner.max_depth = scan_depth;
-                        scanner.discover_roots_with_progress(&roots, &c, &discover_progress)
+                        scanner.discover_roots_streaming(&roots, &c, &discover_progress, &discover_sink)
                     }
                 })
                 .await;
@@ -1215,22 +1279,23 @@ impl RutargetApp {
                     });
                 }
                 this.rows = rows;
-                this.sort_rows();
+                // Keep order stable during scanning to avoid list jumping; final sort happens on completion.
+                if missed_n == 0 {
+                    this.sort_rows();
+                }
                 this.detail_ix = this.rows.first().map(|_| 0);
                 this.reset_detail_scroll();
-                if missed_n == 0 {
-                    // 全部命中缓存：直接收尾
-                    this.scanning = false;
-                }
                 cx.notify();
             })
             .ok();
 
             // ===== 阶段 2：只对缓存未命中的项目做深度统计，逐批上报进度 =====
             // 逐个统计：单个超大 target 不会拖住整批，完成一个就刷新一个并落盘缓存
-            let batch_size = 1usize;
+            let batch_size = 4usize; // small batches keep UI updates responsive with less overhead
             let mut updated_cache = cache;
             let mut done_count = 0usize;
+            let mut batches_since_save = 0usize;
+            let mut last_cache_save = std::time::Instant::now();
             for chunk_start in (0..missed_dirs.len()).step_by(batch_size) {
                 if cancel.is_cancelled() {
                     break;
@@ -1285,8 +1350,13 @@ impl RutargetApp {
                 for (key, entry) in entries {
                     updated_cache.insert(key, entry);
                 }
-                // 每批统计完就写盘：深度统计较慢，中途关闭程序也不丢失已完成的结果
-                {
+                // Periodically persist cache (finalization also saves). This reduces IO overhead.
+                batches_since_save += 1;
+                let should_save = batches_since_save >= 5
+                    || last_cache_save.elapsed() >= std::time::Duration::from_secs(10);
+                if should_save {
+                    batches_since_save = 0;
+                    last_cache_save = std::time::Instant::now();
                     let cache_snapshot = updated_cache.clone();
                     this.update(cx, |this, cx| {
                         if let Some(store) = this.store.clone() {
@@ -1296,11 +1366,14 @@ impl RutargetApp {
                             })
                             .detach();
                         }
+                        if let Some(p) = &this.scan_progress {
+                            if let Ok(mut g) = p.lock() {
+                                g.current = None;
+                            }
+                        }
                     })
                     .ok();
-                }
-                {
-                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                } else if let Ok(mut p) = progress.lock() {
                     p.current = None;
                 }
             }
@@ -1311,9 +1384,18 @@ impl RutargetApp {
                     return;
                 }
                 if this.scan_cancel.is_cancelled() {
+                    this.target_cache = updated_cache.clone();
                     this.scanning = false;
                     this.scan_pending = false;
                     this.status = "扫描已停止".into();
+                    if let Some(store) = this.store.clone() {
+                        let cache_to_save = this.target_cache.clone();
+                        let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                            store.save_target_cache(&cache_to_save).await?;
+                            Ok(())
+                        });
+                        task.detach();
+                    }
                     cx.notify();
                     return;
                 }

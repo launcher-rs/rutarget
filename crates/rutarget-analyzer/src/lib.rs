@@ -8,7 +8,6 @@ use std::time::SystemTime;
 
 use rutarget_core::CancelToken;
 use rutarget_core::fsutil::directory_size_with_mtime_cancellable;
-use rutarget_core::parallel;
 use rutarget_core::scan_state::TargetCacheEntry;
 use rutarget_core::targetdir;
 use rutarget_core::{Analyzer, ProfileBreakdown, ProjectInfo, Result, TargetBreakdown};
@@ -187,21 +186,14 @@ pub fn analyze_target_cancellable(target_dir: &Path, cancel: &CancelToken) -> Re
             modified: meta.modified().ok(),
         });
     }
-    let cancel_for_entries = cancel.clone();
-    let scans = parallel::map_cancellable(
-        &entries,
-        move |entry| scan_target_entry(entry, &cancel_for_entries),
-        cancel,
-    );
-
     let mut latest: Option<SystemTime> = None;
     let mut breakdown = TargetBreakdown::default();
-    for (entry, scan) in entries.iter().zip(scans) {
-        // 取消时未完成的条目为 None，跳过；索引与条目严格对齐不会错位
-        let Some(scan) = scan else {
-            continue;
-        };
+    for entry in &entries {
+        if cancel.is_cancelled() {
+            break;
+        }
         latest = latest.max(entry.modified);
+        let scan = scan_target_entry(entry, cancel);
         match scan {
             EntryScan::Other {
                 size,

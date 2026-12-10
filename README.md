@@ -24,14 +24,15 @@ Rust `target` 目录管理器。扫描磁盘上的 Rust 项目，统计 `target`
 ## 依赖
 
 - Rust edition 2024，依赖见 `Cargo.toml`（clap、tokio、walkdir、toasty、chrono 等，均来自 crates.io）。
-- **GUI 依赖 rgpui 1.9.0，目前以本地 path 引用**：
+- **GUI 依赖 rgpui 1.9.0（eat/1.9.0 分支）**：
 
-  ```toml
-  rgpui = { path = "../rgpui/crates/rgpui" }
-  rgpui-platform = { path = "../rgpui/crates/rgpui-platform" }
-  ```
+  `	oml
+  rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+  rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+  `
 
-  因此直接 clone 本仓库后构建 GUI，需要在与本仓库同级的目录下放置 rgpui 仓库（`../rgpui`）。命令行部分（`rutarget-cli`）不依赖 rgpui，可独立构建。
+  命令行部分（
+utarget-cli）不依赖 rgpui，可独立构建。
 
 ## 构建与运行
 

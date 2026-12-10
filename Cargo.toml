@@ -22,10 +22,11 @@ toasty = { version = "0.12", features = ["turso"] }
 toasty-driver-turso = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 walkdir = "2"
+ignore = "0.4"
 
 # rgpui 1.9.0（feat/1.9.0 分支，本地 path 引用，支持热更新）
-rgpui = { path = "../rgpui/crates/rgpui" }
-rgpui-platform = { path = "../rgpui/crates/rgpui-platform" }
+rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

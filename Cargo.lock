@@ -13,6 +13,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "accesskit_android"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad26b08e8e407a76aa8c80f23fcbfba890b83d22596e274989937589149082ec"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "jni",
+ "log",
+]
+
+[[package]]
 name = "accesskit_atspi_common"
 version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1693,6 +1705,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e71406cd8807725f7ac2f999a4cdd32e98f829fdf65f528343cebf945e41df1e"
+dependencies = [
+ "crossbeam-channel",
+ "crossbeam-deque",
+ "crossbeam-epoch",
+ "crossbeam-queue",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2104,6 +2129,17 @@ checksum = "915e80ae7aca23bef767ded8e4a763d0c912c2faaa8bfec1e66d505ebaceb254"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
+]
+
+[[package]]
+name = "dua-core"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20251112afc739de1cbf4e7aeb406b5a4b95d243cd0b0a15ea7a68f0f6c515fe"
+dependencies = [
+ "crossbeam",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3427,6 +3463,22 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "ignore"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df0a7d5f105e76bda602bed0a44af048542d3c9af12ec35aaf16f106c6f34270"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
 ]
 
 [[package]]
@@ -5581,6 +5633,7 @@ dependencies = [
 [[package]]
 name = "rgpui"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -5698,7 +5751,10 @@ dependencies = [
 [[package]]
 name = "rgpui-android"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
+ "accesskit",
+ "accesskit_android",
  "android-activity",
  "android_logger",
  "anyhow",
@@ -5720,6 +5776,7 @@ dependencies = [
 [[package]]
 name = "rgpui-dom"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "js-sys",
  "rgpui",
@@ -5756,6 +5813,7 @@ dependencies = [
 [[package]]
 name = "rgpui-ios"
 version = "0.0.1"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "anyhow",
  "futures",
@@ -5771,6 +5829,7 @@ dependencies = [
 [[package]]
 name = "rgpui-linux"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -5818,6 +5877,7 @@ dependencies = [
 [[package]]
 name = "rgpui-macos"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -5863,6 +5923,7 @@ dependencies = [
 [[package]]
 name = "rgpui-macros"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -5873,6 +5934,7 @@ dependencies = [
 [[package]]
 name = "rgpui-platform"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "console_error_panic_hook",
  "rgpui",
@@ -5887,6 +5949,7 @@ dependencies = [
 [[package]]
 name = "rgpui-web"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "anyhow",
  "futures",
@@ -5908,6 +5971,7 @@ dependencies = [
 [[package]]
 name = "rgpui-wgpu"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -5938,6 +6002,7 @@ dependencies = [
 [[package]]
 name = "rgpui-windows"
 version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#943cd1a1f9afb5de5f4418a2b9b9910734c07448"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -6239,21 +6304,24 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
+ "dua-core",
+ "ignore",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "toasty",
  "toasty-driver-turso",
  "tokio",
+ "walkdir",
 ]
 
 [[package]]
 name = "rutarget-scanner"
 version = "0.1.0"
 dependencies = [
+ "ignore",
  "rutarget-analyzer",
  "rutarget-core",
- "walkdir",
 ]
 
 [[package]]

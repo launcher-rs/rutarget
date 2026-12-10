@@ -7,4 +7,4 @@ description = "rutarget 扫描器：发现 Rust 项目并批量分析"
 [dependencies]
 rutarget-analyzer.workspace = true
 rutarget-core.workspace = true
-walkdir.workspace = true
+ignore.workspace = true

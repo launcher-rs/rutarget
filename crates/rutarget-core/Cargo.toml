@@ -7,6 +7,7 @@ description = "rutarget 核心：数据模型、Analyzer trait、历史存储"
 [dependencies]
 chrono.workspace = true
 dirs.workspace = true
+ignore.workspace = true
 thiserror.workspace = true
 toasty.workspace = true
 toasty-driver-turso.workspace = true
@@ -15,3 +16,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+walkdir.workspace = true
+ignore = "0.4"
+dua-core = "7"
