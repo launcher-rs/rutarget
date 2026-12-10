@@ -1431,6 +1431,8 @@ impl RutargetApp {
             return;
         }
         self.scan_cancel.cancel();
+        // Bump generation so any in-flight scan task ignores stale completion.
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         self.scanning = false;
         self.scan_pending = false;
         if let Some(progress) = &self.scan_progress {
@@ -1438,7 +1440,7 @@ impl RutargetApp {
             p.phase = ScanPhase::Cancelled;
             p.current = None;
         }
-        self.status = "正在停止扫描…".into();
+        self.status = "已停止扫描".into();
         cx.notify();
     }
 
