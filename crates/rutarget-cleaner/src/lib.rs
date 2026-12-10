@@ -266,22 +266,110 @@ fn read_dirs(path: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// 删除目录并累计结果：删除失败不中断，记录可诊断的失败项
+/// 删除目录：优先快速整目录删除；失败时降级为尽力删除（跳过单个失败项并报告）。
 fn remove_if_dir(path: &Path, result: &mut CleanResult) {
     if !path.is_dir() {
         return;
     }
+    // Fast path.
     let mut latest: Option<SystemTime> = None;
-    let freed = directory_size_with_mtime(path, &mut latest);
-    if let Err(err) = std::fs::remove_dir_all(path) {
-        let message = err.to_string();
-        result.failures.push(CleanFailure {
-            path: path.to_path_buf(),
-            kind: diagnose::classify_failure(&message),
-            message,
-        });
-    } else {
-        result.freed += freed;
+    let planned_freed = directory_size_with_mtime(path, &mut latest);
+    if std::fs::remove_dir_all(path).is_ok() {
+        result.freed += planned_freed;
+        return;
     }
+
+    // Best-effort fallback: remove what can be removed, report what cannot.
+    let (freed, failures) = remove_tree_best_effort(path);
+    result.freed += freed;
+    result.failures.extend(failures);
+
+    // If directory disappeared after best-effort cleanup, ensure accounting is not under-reported.
+    if !path.exists() && freed < planned_freed && result.failures.is_empty() {
+        result.freed = result.freed.saturating_add(planned_freed - freed);
+    }
+}
+
+fn remove_file_best_effort(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Retry after clearing read-only attribute.
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
+                    return std::fs::remove_file(path);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn remove_tree_best_effort(path: &Path) -> (u64, Vec<CleanFailure>) {
+    let mut freed = 0u64;
+    let mut failures = Vec::new();
+
+    let entries = match std::fs::read_dir(path) {
+        Ok(e) => e,
+        Err(err) => {
+            failures.push(CleanFailure {
+                path: path.to_path_buf(),
+                kind: diagnose::classify_failure(&err.to_string()),
+                message: err.to_string(),
+            });
+            return (0, failures);
+        }
+    };
+
+    for entry in entries.flatten() {
+        let child = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(err) => {
+                failures.push(CleanFailure {
+                    path: child,
+                    kind: diagnose::classify_failure(&err.to_string()),
+                    message: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        if file_type.is_dir() {
+            let (child_freed, mut child_failures) = remove_tree_best_effort(&child);
+            freed += child_freed;
+            failures.append(&mut child_failures);
+            if child.exists() {
+                let _ = std::fs::remove_dir(&child);
+            }
+            continue;
+        }
+
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        match remove_file_best_effort(&child) {
+            Ok(()) => freed += size,
+            Err(err) => failures.push(CleanFailure {
+                path: child,
+                kind: diagnose::classify_failure(&err.to_string()),
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    // Remove root dir if empty now.
+    if path.exists() {
+        let _ = std::fs::remove_dir(path);
+    }
+
+    (freed, failures)
 }
 
 #[cfg(test)]
@@ -361,6 +449,106 @@ mod tests {
         assert!(!root.join("target/debug").exists());
         assert!(!root.join("target-shim/debug").exists());
         assert!(root.join("target-shim/CACHEDIR.TAG").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_missing_target_returns_zero() {
+        let root = std::env::temp_dir().join(format!("rutarget-clean-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let result = clean_detailed(&root, CleanLevel::Debug).unwrap();
+        assert_eq!(result.freed, 0);
+        assert!(!result.has_failures());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_detailed_removes_readonly_files() {
+        let root = std::env::temp_dir().join(format!("rutarget-clean-readonly-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("target/debug/incremental");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("locked.bin");
+        fs::write(&file, vec![0u8; 128]).unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+
+        let result = clean_detailed(&root, CleanLevel::Incremental).unwrap();
+        assert_eq!(result.freed, 128);
+        assert!(!result.has_failures());
+        assert!(!root.join("target/debug/incremental").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_incremental_handles_multiple_profiles_and_triples() {
+        let root = std::env::temp_dir().join(format!("rutarget-clean-multi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (dir, size) in [
+            ("target/debug/incremental", 10u64),
+            ("target/release/incremental", 20),
+            ("target/x86_64-pc-windows-msvc/debug/incremental", 30),
+            ("target/x86_64-pc-windows-msvc/release/incremental", 40),
+            ("target/debug/deps", 999),
+        ] {
+            let dir = root.join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("f.bin"), vec![0u8; size as usize]).unwrap();
+        }
+
+        let result = clean_detailed(&root, CleanLevel::Incremental).unwrap();
+        assert_eq!(result.freed, 100);
+        assert!(!result.has_failures());
+        assert!(!root.join("target/debug/incremental").exists());
+        assert!(!root.join("target/release/incremental").exists());
+        assert!(!root.join("target/x86_64-pc-windows-msvc/debug/incremental").exists());
+        assert!(!root.join("target/x86_64-pc-windows-msvc/release/incremental").exists());
+        assert!(root.join("target/debug/deps").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_best_effort_skips_locked_file_and_reports_it() {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x00000001;
+        const FILE_SHARE_WRITE: u32 = 0x00000002;
+
+        let root = std::env::temp_dir().join(format!("rutarget-clean-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("target/debug/deps");
+        fs::create_dir_all(&dir).unwrap();
+
+        let locked = dir.join("locked.dll");
+        let deletable = dir.join("ok.bin");
+        fs::write(&locked, vec![1u8; 64]).unwrap();
+        fs::write(&deletable, vec![2u8; 32]).unwrap();
+
+        // Keep file open without FILE_SHARE_DELETE to simulate a running process (e.g. cargo-built exe).
+        let _handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&locked)
+            .unwrap();
+
+        let result = clean_detailed(&root, CleanLevel::Debug).unwrap();
+        // deletable file should be removed; locked file should be reported
+        assert!(result.freed >= 32);
+        assert!(result.has_failures());
+        assert!(result.failures.iter().any(|f| f.path.ends_with("locked.dll")));
+        assert!(!deletable.exists());
+        assert!(locked.exists());
+
+        drop(_handle);
         let _ = fs::remove_dir_all(&root);
     }
 }
