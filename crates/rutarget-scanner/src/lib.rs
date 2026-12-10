@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use walkdir::WalkDir;
 
-use rutarget_analyzer::TargetAnalyzer;
+use rutarget_analyzer::{TargetAnalyzer, cache_entry_from, project_info_from_cache};
 use rutarget_core::fsutil::project_key;
 use rutarget_core::parallel;
+use rutarget_core::scan_state::{ProgressHandle, TargetCache, TargetCacheEntry};
 use rutarget_core::targetdir;
 use rutarget_core::{CancelToken, ProjectInfo};
 
@@ -38,6 +39,18 @@ const SKIP_DIRS: &[&str] = &[
     "dist",
 ];
 
+/// 阶段 1 prepare 的结果：命中缓存则 `cached=Some`，否则阶段 2 需深度统计。
+pub struct PreparedProject {
+    pub dir: PathBuf,
+    pub cached: Option<ProjectInfo>,
+    /// 指纹不匹配但有旧缓存：旧值可作为占位显示（标记为"上次"），
+    /// 避免阶段 2 重新统计期间把已有的大小/构建时间清空。
+    pub stale: Option<ProjectInfo>,
+    /// 根本没有 target 目录（未构建）：内容是空的，但不是"缓存复用"，
+    /// UI 需区分展示，避免误导用户以为缓存给了空结果。
+    pub no_target: bool,
+}
+
 /// 项目扫描器
 pub struct Scanner {
     /// 目录递归深度上限（根目录为 0）
@@ -52,10 +65,11 @@ impl Default for Scanner {
 }
 
 impl Scanner {
-    /// 创建扫描器（默认深度 6 层）
+    /// 创建扫描器（默认深度 3 层：项目一般在扫描目录的前 1~3 层，
+    /// 更深的遍历在冷缓存下会非常慢且几乎没有收益）
     pub fn new() -> Self {
         Self {
-            max_depth: 6,
+            max_depth: 3,
             analyzer: TargetAnalyzer,
         }
     }
@@ -102,6 +116,153 @@ impl Scanner {
         self.scan_projects_with_cancel(dirs, &CancelToken::default())
     }
 
+    /// 阶段 1：只发现项目目录，不做任何 target 体积统计（快）。
+    ///
+    /// 发现结果按去重 key 排序稳定，供 UI 先填充列表。
+    pub fn discover_roots(&self, roots: &[PathBuf], cancel: &CancelToken) -> Vec<PathBuf> {
+        self.discover_impl(roots, cancel, None)
+    }
+
+    /// 带实时进度的发现：边遍历边把「已遍历条目 / 当前目录 / 已发现项目」写入
+    /// `progress`，让 UI 在阶段 1 就能看到进展，而不是长时间停在 0。
+    pub fn discover_roots_with_progress(
+        &self,
+        roots: &[PathBuf],
+        cancel: &CancelToken,
+        progress: &ProgressHandle,
+    ) -> Vec<PathBuf> {
+        self.discover_impl(roots, cancel, Some(progress))
+    }
+
+    fn discover_impl(
+        &self,
+        roots: &[PathBuf],
+        cancel: &CancelToken,
+        progress: Option<&ProgressHandle>,
+    ) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut dirs = Vec::new();
+        for root in roots {
+            if cancel.is_cancelled() {
+                break;
+            }
+            // 更新当前正在遍历的根目录名，让用户知道在动
+            if let Some(p) = progress {
+                let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+                g.current_dir = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .or_else(|| Some(root.to_string_lossy().into_owned()));
+            }
+            for dir in self.find_projects_impl(root, cancel, progress) {
+                if seen.insert(project_key(&dir)) {
+                    dirs.push(dir);
+                    if let Some(p) = progress {
+                        let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+                        g.discovered = dirs.len();
+                    }
+                }
+            }
+        }
+        if let Some(p) = progress {
+            let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+            g.current_dir = None;
+        }
+        dirs
+    }
+
+    /// 阶段 1 的单个项目准备：读取浅层指纹，命中缓存则直接产出结果。
+    ///
+    /// `cached` 为 `Some` 表示命中（可立即显示，无需阶段 2）；`None` 表示需要深度统计。
+    pub fn prepare_project(&self, dir: &Path, cache: &TargetCache) -> PreparedProject {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+        let target_dirs: Vec<PathBuf> = targetdir::all(dir)
+            .into_iter()
+            .filter(|d| d.is_dir())
+            .collect();
+
+        // 无 target：直接产出空信息，不需要阶段 2
+        if target_dirs.is_empty() {
+            return PreparedProject {
+                dir: dir.to_path_buf(),
+                cached: Some(ProjectInfo {
+                    name,
+                    path: dir.to_path_buf(),
+                    target_dir: None,
+                    target_dirs: Vec::new(),
+                    target_size: 0,
+                    breakdown: None,
+                    last_build: None,
+                }),
+                stale: None,
+                no_target: true,
+            };
+        }
+
+        let fingerprint = targetdir::shallow_fingerprint(&target_dirs).unwrap_or(0);
+        let key = project_key(dir);
+        let entry = cache.get(&key);
+        // 指纹一致：直接复用；不一致但有旧条目：先用旧值占位（标记"上次"），阶段 2 再刷新
+        let cached = entry
+            .filter(|e| e.fingerprint == fingerprint)
+            .map(|e| project_info_from_cache(dir, name.clone(), target_dirs.clone(), e));
+        let stale = entry
+            .filter(|e| e.fingerprint != fingerprint)
+            .map(|e| project_info_from_cache(dir, name, target_dirs, e));
+        PreparedProject {
+            dir: dir.to_path_buf(),
+            cached,
+            stale,
+            no_target: false,
+        }
+    }
+
+    /// 阶段 2：深度统计一个缓存未命中的项目，返回（结果, 需写入缓存的条目, key）。
+    pub fn analyze_miss(
+        &self,
+        dir: &Path,
+        cancel: &CancelToken,
+    ) -> (ProjectInfo, TargetCacheEntry, String) {
+        let target_dirs: Vec<PathBuf> = targetdir::all(dir)
+            .into_iter()
+            .filter(|d| d.is_dir())
+            .collect();
+        let fingerprint = targetdir::shallow_fingerprint(&target_dirs).unwrap_or(0);
+        let key = project_key(dir);
+        let info = self
+            .analyzer
+            .scan_with_cancel(dir, cancel)
+            .unwrap_or_else(|_| ProjectInfo {
+                name: dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path: dir.to_path_buf(),
+                target_dir: target_dirs.first().cloned(),
+                target_dirs: target_dirs.clone(),
+                target_size: 0,
+                breakdown: None,
+                last_build: None,
+            });
+        let entry = cache_entry_from(&info, fingerprint);
+        (info, entry, key)
+    }
+
+    /// 阶段 2：批量深度统计缓存未命中的项目（批次内并行，便于逐批上报进度）。
+    ///
+    /// 返回长度与 `dirs` 一致；取消时未完成的项为 `None`。
+    pub fn analyze_batch(
+        &self,
+        dirs: &[PathBuf],
+        cancel: &CancelToken,
+    ) -> Vec<Option<(ProjectInfo, TargetCacheEntry, String)>> {
+        let cancel_for = cancel.clone();
+        parallel::map_cancellable(dirs, move |dir| self.analyze_miss(dir, &cancel_for), cancel)
+    }
+
     /// 可取消的项目分析
     pub fn scan_projects_with_cancel(
         &self,
@@ -132,6 +293,15 @@ impl Scanner {
 
     /// 可取消的项目发现
     pub fn find_projects_with_cancel(&self, root: &Path, cancel: &CancelToken) -> Vec<PathBuf> {
+        self.find_projects_impl(root, cancel, None)
+    }
+
+    fn find_projects_impl(
+        &self,
+        root: &Path,
+        cancel: &CancelToken,
+        progress: Option<&ProgressHandle>,
+    ) -> Vec<PathBuf> {
         let mut found = Vec::new();
         // 大目录树顺序遍历时周期性让出时间片，避免系统其他程序被拖慢
         let visited = Cell::new(0usize);
@@ -143,6 +313,10 @@ impl Scanner {
                 visited.set(n);
                 if n.is_multiple_of(200) {
                     std::thread::sleep(Duration::from_millis(1));
+                    if let Some(p) = progress {
+                        let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+                        g.visited = n;
+                    }
                 }
                 !is_skipped(e)
             })
@@ -152,8 +326,20 @@ impl Scanner {
                 break;
             }
             if entry.file_type().is_dir() && entry.path().join("Cargo.toml").is_file() {
+                if let Some(p) = progress {
+                    let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+                    g.current_dir = entry
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                        .into();
+                }
                 found.push(entry.path().to_path_buf());
             }
+        }
+        if let Some(p) = progress {
+            let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+            g.visited = visited.get();
         }
         filter_workspace_members(found)
     }
@@ -244,6 +430,86 @@ mod tests {
         assert_eq!(infos[0].target_size, 100);
         assert_eq!(infos[1].name, "small");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 两阶段扫描：缓存命中时阶段 2 无需重扫，指纹变化后重新统计
+    #[test]
+    fn staged_scan_reuses_cache_then_refreshes() {
+        let root =
+            std::env::temp_dir().join(format!("rutarget-staged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("demo");
+        let deps = project.join("target/debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(deps.join("f.bin"), vec![0u8; 100]).unwrap();
+
+        let scanner = Scanner::new();
+        let cancel = CancelToken::default();
+        let dirs = scanner.discover_roots(std::slice::from_ref(&root), &cancel);
+        assert_eq!(dirs.len(), 1);
+
+        // 首次：无缓存，prepare 未命中；深度统计得到 100 字节
+        let cache = TargetCache::new();
+        let prepared = scanner.prepare_project(&dirs[0], &cache);
+        assert!(prepared.cached.is_none());
+        let (info, entry, key) = scanner.analyze_miss(&dirs[0], &cancel);
+        assert_eq!(info.target_size, 100);
+        let mut cache = cache;
+        cache.insert(key, entry);
+
+        // 指纹未变：prepare 命中，直接复用缓存结果
+        let prepared = scanner.prepare_project(&dirs[0], &cache);
+        let hit = prepared.cached.expect("指纹未变应命中缓存");
+        assert_eq!(hit.target_size, 100);
+        assert_eq!(hit.name, "demo");
+
+        // 指纹变化（新增构建产物）：prepare 不再命中
+        fs::write(deps.join("g.bin"), vec![0u8; 50]).unwrap();
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let prepared = scanner.prepare_project(&dirs[0], &cache);
+        assert!(prepared.cached.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 未构建的项目不应被算作"缓存复用"（否则会显示 0 B 却说复用了缓存）
+    #[test]
+    fn prepare_marks_projects_without_target() {
+        let root = std::env::temp_dir().join(format!("rutarget-notarget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+
+        let prepared = Scanner::new().prepare_project(&root, &TargetCache::new());
+        assert!(prepared.no_target, "无 target 目录应标记 no_target");
+        assert_eq!(prepared.cached.unwrap().target_size, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 发现阶段应实时上报进度（遍历数、发现数），让用户看到阶段 1 在动
+    #[test]
+    fn discover_reports_live_progress() {
+        let root =
+            std::env::temp_dir().join(format!("rutarget-progress-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for name in ["a", "b"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("Cargo.toml"), "[package]").unwrap();
+        }
+        let progress = ProgressHandle::default();
+        let dirs = Scanner::new().discover_roots_with_progress(
+            std::slice::from_ref(&root),
+            &CancelToken::default(),
+            &progress,
+        );
+        let snap = progress.lock().unwrap();
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(snap.discovered, 2);
+        assert!(snap.visited >= 2);
+        drop(snap);
         let _ = fs::remove_dir_all(&root);
     }
 

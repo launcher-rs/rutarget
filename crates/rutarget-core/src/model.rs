@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 /// target 目录里一个构建产物目录（如 `debug`、`release`、`<triple>/release`）的空间分解
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfileBreakdown {
     /// 相对 target 的目录名，如 "debug" 或 "x86_64-pc-windows-msvc/release"
     pub name: String,
@@ -21,7 +23,7 @@ pub struct ProfileBreakdown {
 }
 
 /// target 目录整体空间分解
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TargetBreakdown {
     /// target 总大小（字节）
     pub total: u64,

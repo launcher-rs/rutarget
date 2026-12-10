@@ -2,11 +2,18 @@
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rutarget_core::targetdir;
 
 /// 最多检查的可执行文件数（控制同步扫描开销，避免弹对话框时卡顿）
 const MAX_EXE_CHECK: usize = 256;
+
+/// 同步检测的时间预算。
+///
+/// 这个检测在弹确认框之前同步执行，扫描同时进行时磁盘很忙，
+/// 没有预算就可能把界面卡住好几秒；宁可少查几个文件也不能卡 UI。
+const CHECK_BUDGET: Duration = Duration::from_millis(120);
 
 /// 清理失败类别
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,35 +63,44 @@ impl CleanFailure {
 ///
 /// Windows 上正在运行的 .exe / .dll 无法以写方式打开，据此判断占用。
 /// 其他平台上运行中的文件通常仍可写，检测自然为空（无害）。
-/// 为保证弹确认框时的响应速度，最多检查 `MAX_EXE_CHECK` 个文件。
+/// 为保证弹确认框时的响应速度，最多检查 `MAX_EXE_CHECK` 个文件，
+/// 且整个检测有 [`CHECK_BUDGET`] 的时间预算（超时即返回已查到的结果）。
 pub fn detect_in_use(project_path: &Path) -> Vec<PathBuf> {
     // 只有 Windows 会锁定运行中的可执行文件；Unix 允许删除运行中的文件，
     // 且只读文件也会导致写打开失败，误报率高，故不做检测。
     if cfg!(not(windows)) {
         return Vec::new();
     }
+    let deadline = Instant::now() + CHECK_BUDGET;
     let mut candidates = Vec::new();
     for target in targetdir::all(project_path) {
+        if Instant::now() >= deadline {
+            break;
+        }
         if target.is_dir() {
-            collect_executables(&target, &mut candidates, 0);
+            collect_executables(&target, &mut candidates, 0, deadline);
         }
         if candidates.len() >= MAX_EXE_CHECK {
             break;
         }
     }
-    candidates.into_iter().filter(|p| is_locked(p)).collect()
+    candidates
+        .into_iter()
+        .take_while(|_| Instant::now() < deadline)
+        .filter(|p| is_locked(p))
+        .collect()
 }
 
-/// 递归收集可执行文件（限制深度与数量）
-fn collect_executables(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if out.len() >= MAX_EXE_CHECK || depth > 4 {
+/// 递归收集可执行文件（限制深度、数量与时间预算）
+fn collect_executables(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, deadline: Instant) {
+    if out.len() >= MAX_EXE_CHECK || depth > 4 || Instant::now() >= deadline {
         return;
     }
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
     for entry in read_dir.flatten() {
-        if out.len() >= MAX_EXE_CHECK {
+        if out.len() >= MAX_EXE_CHECK || Instant::now() >= deadline {
             break;
         }
         let Ok(file_type) = entry.file_type() else {
@@ -97,7 +113,7 @@ fn collect_executables(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
             if depth == 0 && name == "package" {
                 continue;
             }
-            collect_executables(&entry.path(), out, depth + 1);
+            collect_executables(&entry.path(), out, depth + 1, deadline);
         } else if file_type.is_file() && is_executable_name(&entry.path()) {
             out.push(entry.path());
         }

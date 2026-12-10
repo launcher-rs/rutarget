@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use rutarget_core::CancelToken;
 use rutarget_core::fsutil::directory_size_with_mtime_cancellable;
 use rutarget_core::parallel;
+use rutarget_core::scan_state::TargetCacheEntry;
 use rutarget_core::targetdir;
 use rutarget_core::{Analyzer, ProfileBreakdown, ProjectInfo, Result, TargetBreakdown};
 
@@ -21,6 +22,40 @@ pub struct TargetScan {
     pub breakdown: TargetBreakdown,
     /// target 内最新修改时间（视为最后构建时间）
     pub last_build: Option<SystemTime>,
+}
+
+/// 把一次完整扫描结果转成可持久化的缓存条目。
+pub fn cache_entry_from(info: &ProjectInfo, fingerprint: i64) -> TargetCacheEntry {
+    TargetCacheEntry {
+        fingerprint,
+        size: info.target_size,
+        last_build: info.last_build.map(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        }),
+        breakdown: info.breakdown.clone(),
+    }
+}
+
+/// 缓存命中：用缓存条目重建 `ProjectInfo`（跳过耗时的体积统计）。
+pub fn project_info_from_cache(
+    path: &std::path::Path,
+    name: String,
+    target_dirs: Vec<std::path::PathBuf>,
+    entry: &TargetCacheEntry,
+) -> ProjectInfo {
+    ProjectInfo {
+        name,
+        path: path.to_path_buf(),
+        target_dir: target_dirs.first().cloned(),
+        target_dirs,
+        target_size: entry.size,
+        breakdown: entry.breakdown.clone(),
+        last_build: entry.last_build.map(|secs| {
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
+        }),
+    }
 }
 
 impl Analyzer for TargetAnalyzer {

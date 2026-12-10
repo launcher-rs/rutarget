@@ -6,7 +6,7 @@
 pub mod diagnose;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 pub use diagnose::{CleanFailure, FailureKind, detect_in_use};
@@ -161,6 +161,17 @@ fn clean_all(project_path: &Path, targets: &[PathBuf]) -> Result<CleanResult> {
     for (ix, target) in targets.iter().enumerate() {
         let mut cmd = Command::new("cargo");
         cmd.arg("clean").current_dir(project_path);
+        // GUI 程序里启动子进程默认会闪一个控制台窗口，这里强制隐藏
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            /// `CREATE_NO_WINDOW`：不新建控制台窗口
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if ix > 0 {
             cmd.env("CARGO_TARGET_DIR", target);
         }

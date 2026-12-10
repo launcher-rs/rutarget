@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::fsutil::project_key;
 
@@ -44,6 +45,86 @@ pub fn all(project: &Path) -> Vec<PathBuf> {
     dirs.into_iter()
         .filter(|dir| seen.insert(project_key(dir)))
         .collect()
+}
+
+/// 计算 target 目录树的"浅层构建指纹"：只读取少量关键条目的修改时间，
+/// 不递归整个目录（那正是我们要避免的耗时操作）。
+///
+/// Cargo 每次构建几乎必然更新 `target/.rustc_info.json` 或 profile 目录里的
+/// deps/incremental 等；把这些位置的 mtime 与目录项数量摘要成一个整数。
+/// 若指纹与上次扫描一致，即可安全复用上次的体积统计结果。
+///
+/// 返回 `None` 表示没有可统计的 target 目录。
+pub fn shallow_fingerprint(target_dirs: &[PathBuf]) -> Option<i64> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for dir in target_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        any = true;
+        // 目录清单本身纳入指纹：新增/删除 target-* 目录会改变它
+        project_key(dir).hash(&mut hasher);
+        // 只取层数很浅的若干条目，避免遍历 deps 里的海量文件
+        let mut probe: Vec<PathBuf> = vec![dir.clone()];
+        for name in [
+            ".rustc_info.json",
+            "CACHEDIR.TAG",
+            ".cargo-lock",
+            "debug",
+            "release",
+        ] {
+            probe.push(dir.join(name));
+        }
+        // profile 目录的 mtime：构建会更新它们（含自定义 profile / 交叉编译目录）。
+        // 再下探一层到 deps/incremental/.fingerprint —— Cargo 多数构建只改动这些
+        // 子目录里的文件，父目录 mtime 未必变化，必须纳入才能发现"构建过"。
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let profile = entry.path();
+                probe.push(profile.clone());
+                for sub in ["deps", "incremental", "build", ".fingerprint"] {
+                    probe.push(profile.join(sub));
+                }
+                // 交叉编译目录（如 x86_64-pc-windows-msvc）下还有一层 profile
+                if let Ok(sub_entries) = std::fs::read_dir(&profile) {
+                    for sub_entry in sub_entries.flatten() {
+                        if sub_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            let nested = sub_entry.path();
+                            probe.push(nested.clone());
+                            for inner in ["deps", "incremental", ".fingerprint"] {
+                                probe.push(nested.join(inner));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 先按路径排序再摘要：`read_dir` 的返回顺序不保证稳定，
+        // 顺序一变就会被误判成「target 变化了」，缓存于是永远不命中。
+        let mut stamps: Vec<(String, u128)> = probe
+            .into_iter()
+            .filter_map(|path| {
+                let meta = std::fs::metadata(&path).ok()?;
+                let mtime = meta.modified().ok()?;
+                // 用纳秒级时间戳参与摘要，能捕捉到秒内的连续构建
+                let nanos = mtime.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+                Some((project_key(&path), nanos))
+            })
+            .collect();
+        stamps.sort();
+        stamps.dedup();
+        for (key, nanos) in stamps {
+            key.hash(&mut hasher);
+            nanos.hash(&mut hasher);
+        }
+    }
+    any.then(|| hasher.finish() as i64)
 }
 
 /// 目录是否像 Cargo target 目录（有 profile 子目录或 Cargo 的标记文件）

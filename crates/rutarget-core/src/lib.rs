@@ -8,12 +8,16 @@ pub mod format;
 pub mod fsutil;
 pub mod model;
 pub mod parallel;
+pub mod scan_state;
 pub mod store;
 pub mod targetdir;
 
 pub use analyze::Analyzer;
 pub use cancel::CancelToken;
 pub use model::{HistoryEntry, ProfileBreakdown, ProjectInfo, TargetBreakdown};
+pub use scan_state::{
+    ProgressHandle, ScanPhase, ScanProgress, TargetCache, TargetCacheEntry, new_progress,
+};
 pub use store::{ProjectSnapshot, Store};
 
 /// 统一结果类型

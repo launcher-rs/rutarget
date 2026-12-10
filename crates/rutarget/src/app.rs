@@ -11,15 +11,18 @@ use rgpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, Bounds, Button, ButtonVariant,
     ButtonVariants, Card, Checkbox, ClipboardItem, Context, ContextMenuExt, DialogButtonProps,
     Disableable, Div, DropdownMenu, ExternalPaths, Icon, IconName, IntoElement, PathPromptOptions,
-    Point, PopupMenuItem, Render, Root, ScrollHandle, ScrollStrategy, ScrollableElement, Scrollbar,
-    ScrollbarAxis, SharedString, Spinner, Stateful, Task, UniformListScrollHandle, WeakEntity,
-    Window, WindowBounds, WindowExt, WindowOptions, div, hsla, prelude::*, px, rgb, size,
-    uniform_list,
+    Point, Popover, PopupMenuItem, Render, Root, ScrollHandle, ScrollStrategy, ScrollableElement,
+    Scrollbar, ScrollbarAxis, SharedString, Spinner, Stateful, Task, Tooltip,
+    UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowExt, WindowOptions, div, hsla,
+    prelude::*, px, rgb, size, uniform_list,
 };
 
 use rutarget_cleaner::{CleanLevel, clean_detailed, detect_in_use};
 use rutarget_core::format::{format_date, format_relative_time, format_size};
 use rutarget_core::fsutil::project_key;
+use rutarget_core::scan_state::{
+    ProgressHandle, ScanPhase, TargetCache, new_progress as make_progress,
+};
 use rutarget_core::{CancelToken, HistoryEntry, ProjectInfo, Store};
 use rutarget_scanner::Scanner;
 
@@ -91,6 +94,102 @@ fn root_index_of(roots: &[PathBuf], path: &Path) -> Option<usize> {
         })
         .max_by_key(|(_, root)| root.components().count())
         .map(|(ix, _)| ix)
+}
+
+/// 把耗时格式化为 `M 分 S 秒` / `S 秒`
+fn format_elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else {
+        format!("{} 分 {} 秒", secs / 60, secs % 60)
+    }
+}
+
+/// 构造扫描详情面板（Popover 内容），展示阶段、进度、当前项目与缓存命中情况。
+fn scan_detail_panel(progress: &ProgressHandle) -> AnyElement {
+    let snap = progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let title: SharedString = match snap.phase {
+        ScanPhase::Discovering => "阶段 1/2：正在发现项目（快）".into(),
+        ScanPhase::Analyzing => "阶段 2/2：正在统计 target 体积（较慢）".into(),
+        ScanPhase::Cancelled => "扫描已取消".into(),
+        ScanPhase::Idle => "扫描已结束".into(),
+    };
+    let elapsed = snap
+        .started
+        .map(|t| format_elapsed(t.elapsed()))
+        .unwrap_or_else(|| "—".into());
+    let cached_note = if snap.cached > 0 {
+        format!(
+            "其中 {} 个 target 未变化，已复用上次结果；{} 个尚未构建（0 B 属正常）",
+            snap.cached, snap.no_target
+        )
+    } else {
+        format!("{} 个尚未构建（0 B 属正常）", snap.no_target)
+    };
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .w(px(320.))
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(rgb(0x1f2937))
+                .child(title),
+        )
+        .child(div().text_xs().text_color(rgb(0x4b5563)).child(SharedString::from(
+            format!("已发现项目：{} 个", snap.discovered),
+        )))
+        .when(snap.phase == ScanPhase::Discovering, |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6b7280))
+                    .child(SharedString::from(format!(
+                        "已遍历：{} 个目录项",
+                        snap.visited
+                    ))),
+            )
+        })
+        .child(div().text_xs().text_color(rgb(0x4b5563)).child(SharedString::from(
+            format!(
+                "深度统计：{}/{} 个完成",
+                snap.done,
+                snap.pending.max(snap.done)
+            ),
+        )))
+        .child(div().text_xs().text_color(rgb(0x6b7280)).child(SharedString::from(cached_note)))
+        .child(div().text_xs().text_color(rgb(0x6b7280)).child(SharedString::from(
+            format!("已耗时：{elapsed}"),
+        )));
+    if let Some(current) = &snap.current_dir {
+        col = col.child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x2f6fed))
+                .child(SharedString::from(format!("当前目录：{current}"))),
+        );
+    }
+    if let Some(current) = &snap.current {
+        col = col.child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x2f6fed))
+                .child(SharedString::from(format!("当前项目：{current}"))),
+        );
+    }
+    col.child(
+        div()
+            .text_xs()
+            .text_color(rgb(0x9ca3af))
+            .child("发现层数可在「扫描目录 → 扫描深度」调整；统计体积较慢属正常，可点「停止」中断。"),
+    )
+    .into_any_element()
 }
 
 /// 把清理失败诊断汇总成状态栏文案（按类别给出可操作建议）
@@ -412,11 +511,78 @@ impl SortMode {
 }
 
 /// 项目行：扫描结果 + 勾选状态
+#[derive(Clone)]
 struct ProjectRow {
     /// 扫描结果
     info: ProjectInfo,
     /// 是否勾选（批量清理）
     selected: bool,
+    /// 该行数据的新鲜度：本次统计 / 未变化复用 / 正在刷新 / 未构建
+    source: DataState,
+}
+
+/// 行数据状态（在列表「状态」列展示）。
+///
+/// 描述的是「这个值还能不能信」，而不是「值是从缓存还是历史库读出来的」——
+/// 对用户来说缓存和历史快照是同一件事（都是上次的结果），分成两个词只会让人困惑。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataState {
+    /// 本次扫描刚统计完，值是最新的
+    Scanned,
+    /// target 未变化（浅层指纹一致），沿用上次统计的值，值仍然有效
+    Unchanged,
+    /// 显示的是上次的值，但 target 已变化，正在重新统计；扫描结束后变成「未刷新」
+    Refreshing,
+    /// 没有任何历史数据，等待本次统计
+    Pending,
+    /// 没有 target 目录（未构建）
+    NoTarget,
+}
+
+impl DataState {
+    /// 列内短标签。`scanning` 用于区分「正在重新统计」与「本次没轮到」。
+    fn label(self, scanning: bool) -> &'static str {
+        match self {
+            Self::Scanned => "本次",
+            Self::Unchanged => "未变",
+            Self::Refreshing => {
+                if scanning {
+                    "刷新中"
+                } else {
+                    "未刷新"
+                }
+            }
+            Self::Pending => "待统计",
+            Self::NoTarget => "未构建",
+        }
+    }
+
+    /// 悬停提示：解释这个状态到底意味着什么
+    fn hint(self, scanning: bool) -> &'static str {
+        match self {
+            Self::Scanned => "本次扫描刚统计完成，数值是最新的",
+            Self::Unchanged => "target 自上次统计后没有变化（浅层指纹一致），直接沿用上次结果，数值有效",
+            Self::Refreshing => {
+                if scanning {
+                    "target 有变化，正在重新统计；当前显示的是上次的值"
+                } else {
+                    "target 有变化，但本次没有重新统计（扫描被停止），显示的是上次的值"
+                }
+            }
+            Self::Pending => "没有历史数据，正在等待本次统计",
+            Self::NoTarget => "项目下没有 target 目录（尚未构建），0 B 属正常",
+        }
+    }
+
+    /// 标签颜色（沿用界面既有的语义色）
+    fn color(self) -> rgpui::Hsla {
+        match self {
+            Self::Scanned => hsla(142. / 360., 0.7, 0.36, 1.),
+            Self::Unchanged => hsla(220. / 360., 0.8, 0.55, 1.),
+            Self::Refreshing => hsla(32. / 360., 0.85, 0.45, 1.),
+            Self::Pending | Self::NoTarget => hsla(0., 0., 0.55, 1.),
+        }
+    }
 }
 
 /// 页签拖拽载荷：`from` 为根目录索引
@@ -470,6 +636,8 @@ pub struct RutargetApp {
     scan_generation: u64,
     /// 扫描期间又加入了新根目录：当前扫描结束后自动补扫
     scan_pending: bool,
+    /// 项目发现深度（1~8 层，默认 3；可在「扫描目录」菜单调整）
+    scan_depth: usize,
     /// 状态栏文案
     status: SharedString,
     /// 历史存储（未打开数据库时为 None）
@@ -480,6 +648,12 @@ pub struct RutargetApp {
     history_task: Option<Task<()>>,
     /// 扫描任务（持有防 drop 取消）
     scan_task: Option<Task<()>>,
+    /// 定时刷新扫描进度的任务（每 120ms 触发一次 UI 重绘）
+    scan_tick_task: Option<Task<()>>,
+    /// 扫描进度共享句柄（后台写入、UI 读取，供详情面板展示）
+    scan_progress: Option<ProgressHandle>,
+    /// 体积缓存：浅层指纹未变的项目直接复用上次统计
+    target_cache: TargetCache,
     /// 清理任务
     clean_task: Option<Task<()>>,
     /// 设置持久化任务（持有防 drop 取消）
@@ -502,25 +676,44 @@ pub fn init(cx: &mut App) {
         rgpui::tokio::init(cx);
     }
     let handle = rgpui::tokio::Tokio::handle(cx);
-    let (store, last_root, known_text, columns_text, sort_text, snapshots) =
+    let (store, last_root, known_text, columns_text, sort_text, snapshots, target_cache, depth_text) =
         match handle.block_on(async {
             let store = Store::open_default().await?;
             let root = store.setting("scan_root").await?;
             let known = store.setting("known_roots").await?;
             let columns = store.setting("columns").await?;
             let sort = store.setting("sort").await?;
+            let depth = store.setting("scan_depth").await?;
             // 先读出上次扫描结果，让窗口一打开就有内容（后台扫描完成后替换）
             let snapshots = store.latest_snapshots().await.unwrap_or_default();
-            Ok::<_, rutarget_core::Error>((store, root, known, columns, sort, snapshots))
+            // 体积缓存：target 未变化时跳过耗时的深度统计
+            let cache = store.target_cache().await;
+            Ok::<_, rutarget_core::Error>((
+                store, root, known, columns, sort, snapshots, cache, depth,
+            ))
         }) {
-            Ok((store, root, known, columns, sort, snapshots)) => {
-                (Some(store), root, known, columns, sort, snapshots)
+            Ok((store, root, known, columns, sort, snapshots, cache, depth)) => {
+                (Some(store), root, known, columns, sort, snapshots, cache, depth)
             }
             Err(err) => {
                 eprintln!("打开历史数据库失败（历史记录不可用）: {err}");
-                (None, None, None, None, None, Vec::new())
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    TargetCache::new(),
+                    None,
+                )
             }
         };
+    let scan_depth = depth_text
+        .as_deref()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|d| d.clamp(1, 8))
+        .unwrap_or(3);
     let columns = Columns::parse(columns_text.as_deref());
     let (sort, sort_desc) = SortMode::parse(sort_text.as_deref());
     // 首次运行或旧版本升级：以当前扫描根目录作为已保存列表的起点
@@ -550,6 +743,8 @@ pub fn init(cx: &mut App) {
                     sort,
                     sort_desc,
                     snapshots.clone(),
+                    target_cache.clone(),
+                    scan_depth,
                 )
             })
         },
@@ -574,6 +769,8 @@ impl RutargetApp {
         sort: SortMode,
         sort_desc: bool,
         snapshots: Vec<rutarget_core::ProjectSnapshot>,
+        target_cache: TargetCache,
+        scan_depth: usize,
     ) -> Self {
         let roots = last_root.as_deref().map(split_roots).unwrap_or_default();
         // 上次扫描结果作为占位列表，只保留属于当前根目录的项目
@@ -592,6 +789,8 @@ impl RutargetApp {
                     last_build: s.last_build,
                 },
                 selected: false,
+                // 启动时显示的是上次扫描结果，扫描完成后会被刷新
+                source: DataState::Refreshing,
             })
             .collect();
         let has_cached = !rows.is_empty();
@@ -608,11 +807,15 @@ impl RutargetApp {
             scan_cancel: CancelToken::new(),
             scan_generation: 0,
             scan_pending: false,
+            scan_depth,
             status: "就绪".into(),
             store,
             history: Vec::new(),
             history_task: None,
             scan_task: None,
+            scan_tick_task: None,
+            scan_progress: None,
+            target_cache,
             clean_task: None,
             settings_task: None,
             detail_scroll: ScrollHandle::new(),
@@ -687,6 +890,25 @@ impl RutargetApp {
         }));
     }
 
+    /// 设置项目发现深度并持久化（1~8 层）
+    fn set_scan_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
+        self.scan_depth = depth.clamp(1, 8);
+        if let Some(store) = self.store.clone() {
+            let value = self.scan_depth.to_string();
+            let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                store.set_setting("scan_depth", &value).await?;
+                Ok(())
+            });
+            self.settings_task = Some(cx.spawn(async move |_, _| {
+                if let Err(err) = task.await {
+                    eprintln!("保存扫描深度失败: {err}");
+                }
+            }));
+        }
+        self.status = format!("扫描深度已设为 {} 层，下次扫描生效", self.scan_depth).into();
+        cx.notify();
+    }
+
     /// 把根目录勾选/取消勾选（子菜单点击），不自动扫描
     fn toggle_root(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
         let mut roots = self.root_paths();
@@ -713,7 +935,7 @@ impl RutargetApp {
     /// 清空扫描根目录（保留已保存列表）
     fn clear_roots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_roots(&[], window, cx);
-        self.status = "已清空扫描根目录".into();
+        self.status = "已清空扫描目录".into();
         cx.notify();
     }
 
@@ -742,7 +964,7 @@ impl RutargetApp {
             files: false,
             directories: true,
             multiple: true,
-            prompt: Some(SharedString::from("选择要扫描的根目录")),
+            prompt: Some(SharedString::from("选择要扫描的目录")),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(picked))) = receiver.await else {
@@ -815,7 +1037,7 @@ impl RutargetApp {
         }
         let roots = self.root_paths();
         if roots.is_empty() {
-            self.status = "请先输入扫描根目录（多个用 ; 分隔）".into();
+            self.status = "请先添加扫描目录（标题栏「扫描目录」→「选择文件夹…」）".into();
             cx.notify();
             return;
         }
@@ -853,18 +1075,241 @@ impl RutargetApp {
             .join(";");
         let scanned_roots = roots.clone();
         let missing_count = missing.len();
+
+        // 共享进度：后台写入，UI 通过定时 tick 重绘读取
+        let progress = make_progress();
+        self.scan_progress = Some(progress.clone());
+        {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.current = None;
+        }
+        // 定时刷新：让详情面板的耗时/进度实时跳动（不阻塞扫描后台任务）。
+        // 先 drop 上一轮 tick，避免多轮扫描叠加多个定时器。
+        self.scan_tick_task = None;
+        self.scan_tick_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.scanning {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        }));
+
+        let cache = self.target_cache.clone();
+        let scan_depth = self.scan_depth;
         self.scan_task = Some(cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_spawn(
-                    async move { Scanner::new().scan_roots_with_cancel(&roots, &cancel) },
-                )
+            // ===== 阶段 1：发现项目（快），命中缓存的项目立即得到完整体积 =====
+            let discover_cancel = cancel.clone();
+            let discover_progress = progress.clone();
+            let dirs = cx
+                .background_spawn({
+                    let c = discover_cancel.clone();
+                    async move {
+                        let mut scanner = Scanner::new();
+                        scanner.max_depth = scan_depth;
+                        scanner.discover_roots_with_progress(&roots, &c, &discover_progress)
+                    }
+                })
                 .await;
+            if discover_cancel.is_cancelled() {
+                this.update(cx, |this, cx| {
+                    if generation == this.scan_generation {
+                        this.scanning = false;
+                        this.status = "扫描已停止".into();
+                        cx.notify();
+                    }
+                })
+                .ok();
+                return;
+            }
+
+            let scanner = Scanner::new();
+            let prepared: Vec<_> = dirs
+                .iter()
+                .map(|dir| scanner.prepare_project(dir, &cache))
+                .collect();
+            let no_target_n = prepared.iter().filter(|p| p.no_target).count();
+            // 真正命中缓存的数量：排除"没有 target 目录"的空项目
+            let cached_n = prepared
+                .iter()
+                .filter(|p| p.cached.is_some() && !p.no_target)
+                .count();
+            let missed_dirs: Vec<PathBuf> = prepared
+                .iter()
+                .filter(|p| p.cached.is_none())
+                .map(|p| p.dir.clone())
+                .collect();
+            let missed_n = missed_dirs.len();
+            {
+                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.discovered = dirs.len();
+                p.cached = cached_n;
+                p.no_target = no_target_n;
+                p.pending = missed_n;
+                p.phase = if missed_n == 0 {
+                    ScanPhase::Idle
+                } else {
+                    ScanPhase::Analyzing
+                };
+            }
+
+            // 阶段 1 结果立刻显示。关键：未命中缓存的项目**保留旧值**（过期缓存或启动快照），
+            // 标记为「上次」，避免扫描期间把已有的大小/构建时间清空。
             this.update(cx, |this, cx| {
-                // 旧轮次的迟到回调：完全忽略，避免覆盖新一轮列表/状态
                 if generation != this.scan_generation {
                     return;
                 }
-                // 被用户取消：丢弃不完整结果，保留上一轮列表
+                // 启动快照（当前 rows）按 key 索引，作为最后兜底
+                let previous: std::collections::HashMap<String, ProjectInfo> = this
+                    .rows
+                    .iter()
+                    .map(|r| (project_key(&r.info.path), r.info.clone()))
+                    .collect();
+                let mut rows = Vec::with_capacity(prepared.len());
+                for p in prepared {
+                    let (info, source) = if let Some(info) = p.cached {
+                        let source = if p.no_target {
+                            DataState::NoTarget
+                        } else {
+                            DataState::Unchanged
+                        };
+                        (info, source)
+                    } else if let Some(stale) = p.stale {
+                        (stale, DataState::Refreshing)
+                    } else if let Some(old) = previous.get(&project_key(&p.dir)) {
+                        (old.clone(), DataState::Refreshing)
+                    } else {
+                        (
+                            ProjectInfo {
+                                name: p
+                                    .dir
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                path: p.dir,
+                                target_dir: None,
+                                target_dirs: Vec::new(),
+                                target_size: 0,
+                                breakdown: None,
+                                last_build: None,
+                            },
+                            DataState::Pending,
+                        )
+                    };
+                    rows.push(ProjectRow {
+                        info,
+                        selected: false,
+                        source,
+                    });
+                }
+                this.rows = rows;
+                this.sort_rows();
+                this.detail_ix = this.rows.first().map(|_| 0);
+                this.reset_detail_scroll();
+                if missed_n == 0 {
+                    // 全部命中缓存：直接收尾
+                    this.scanning = false;
+                }
+                cx.notify();
+            })
+            .ok();
+
+            // ===== 阶段 2：只对缓存未命中的项目做深度统计，逐批上报进度 =====
+            // 逐个统计：单个超大 target 不会拖住整批，完成一个就刷新一个并落盘缓存
+            let batch_size = 1usize;
+            let mut updated_cache = cache;
+            let mut done_count = 0usize;
+            for chunk_start in (0..missed_dirs.len()).step_by(batch_size) {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let chunk: Vec<PathBuf> = missed_dirs[chunk_start..]
+                    .iter()
+                    .take(batch_size)
+                    .cloned()
+                    .collect();
+                {
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    p.current = chunk
+                        .first()
+                        .and_then(|d| d.file_name())
+                        .map(|n| n.to_string_lossy().into_owned());
+                }
+                let batch_cancel = cancel.clone();
+                let results = cx
+                    .background_spawn(async move {
+                        Scanner::new().analyze_batch(&chunk, &batch_cancel)
+                    })
+                    .await;
+
+                // 拆成 UI 更新（按 key 定位行）与后台状态（缓存/done），避免跨闭包转移所有权。
+                // 不能用 missed_dirs 的下标：阶段 1 已排序，且缓存命中行排在占位行之前。
+                let mut patches: Vec<(String, ProjectInfo)> = Vec::new();
+                let mut entries: Vec<(String, rutarget_core::TargetCacheEntry)> = Vec::new();
+                for (info, entry, key) in results.into_iter().flatten() {
+                    patches.push((key.clone(), info));
+                    entries.push((key, entry));
+                }
+                done_count += patches.len();
+                this.update(cx, |this, cx| {
+                    if generation != this.scan_generation {
+                        return;
+                    }
+                    for (key, info) in patches {
+                        if let Some(row) = this
+                            .rows
+                            .iter_mut()
+                            .find(|r| project_key(&r.info.path) == key)
+                        {
+                            row.info = info;
+                            row.source = DataState::Scanned;
+                        }
+                    }
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    p.done = done_count;
+                    cx.notify();
+                })
+                .ok();
+                for (key, entry) in entries {
+                    updated_cache.insert(key, entry);
+                }
+                // 每批统计完就写盘：深度统计较慢，中途关闭程序也不丢失已完成的结果
+                {
+                    let cache_snapshot = updated_cache.clone();
+                    this.update(cx, |this, cx| {
+                        if let Some(store) = this.store.clone() {
+                            rgpui::tokio::Tokio::spawn_result(cx, async move {
+                                store.save_target_cache(&cache_snapshot).await?;
+                                Ok(())
+                            })
+                            .detach();
+                        }
+                    })
+                    .ok();
+                }
+                {
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    p.current = None;
+                }
+            }
+
+            // 收尾： solid 列表 -> 排序 -> 写历史与缓存
+            this.update(cx, |this, cx| {
+                if generation != this.scan_generation {
+                    return;
+                }
                 if this.scan_cancel.is_cancelled() {
                     this.scanning = false;
                     this.scan_pending = false;
@@ -872,37 +1317,44 @@ impl RutargetApp {
                     cx.notify();
                     return;
                 }
-                this.rows = results
-                    .into_iter()
-                    .map(|info| ProjectRow {
-                        info,
-                        selected: false,
-                    })
-                    .collect();
                 this.sort_rows();
+                this.target_cache = updated_cache;
                 this.scanning = false;
                 this.detail_ix = this.rows.first().map(|_| 0);
                 this.reset_detail_scroll();
                 this.ensure_detail_visible(cx);
                 this.remember_roots(&scanned_roots);
+                {
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    p.phase = ScanPhase::Idle;
+                }
                 let total: u64 = this.rows.iter().map(|r| r.info.target_size).sum();
                 let suffix = if missing_count > 0 {
                     format!("（忽略 {missing_count} 个不存在的目录）")
                 } else {
                     String::new()
                 };
+                let reused = if cached_n > 0 {
+                    format!("，其中 {cached_n} 项 target 未变化沿用上次结果")
+                } else {
+                    String::new()
+                };
                 this.status = format!(
-                    "扫描完成：{} 个项目，target 合计 {}{suffix}",
+                    "扫描完成：{} 个项目，target 合计 {}{reused}{suffix}",
                     this.rows.len(),
-                    format_size(total)
+                    format_size(total),
                 )
                 .into();
-                // 写入历史（tokio 后台执行，不阻塞界面）
+                // 写入历史与缓存（tokio 后台执行，不阻塞界面）
                 if let Some(store) = this.store.clone() {
                     let infos: Vec<ProjectInfo> =
                         this.rows.iter().map(|r| r.info.clone()).collect();
+                    let cache_to_save = this.target_cache.clone();
                     let known_str = join_roots(&this.known_roots);
                     let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                        // 先落盘体积缓存：历史快照写失败不应该连带把缓存一起丢掉，
+                        // 否则下次启动又会全部退化成「未刷新」。
+                        store.save_target_cache(&cache_to_save).await?;
                         store.record_scan(&infos).await?;
                         store.set_setting("scan_root", &root_str).await?;
                         store.set_setting("known_roots", &known_str).await?;
@@ -944,6 +1396,11 @@ impl RutargetApp {
         self.scan_cancel.cancel();
         self.scanning = false;
         self.scan_pending = false;
+        if let Some(progress) = &self.scan_progress {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.phase = ScanPhase::Cancelled;
+            p.current = None;
+        }
         self.status = "正在停止扫描…".into();
         cx.notify();
     }
@@ -1043,6 +1500,7 @@ impl RutargetApp {
                 .find(|r| project_key(&r.info.path) == project_key(&info.path))
             {
                 row.info = info.clone();
+                row.source = DataState::Scanned;
             }
             updated.push(info);
         }
@@ -1058,7 +1516,21 @@ impl RutargetApp {
         };
         let path = row.info.path.clone();
         let name = row.info.name.clone();
-        self.status = format!("正在清理 {name} 的{} ...", level.label()).into();
+        // 扫描还在遍历 target 时清理，两者抢同一批文件：既慢，扫描结果也会失真。
+        // 这里先停掉扫描，清理完再让用户重新扫描（有缓存，重新扫描很快）。
+        let stopped = self.scanning;
+        if stopped {
+            self.stop_scan(cx);
+        }
+        self.status = if stopped {
+            format!(
+                "正在清理 {name} 的{}（已停止扫描，完成后请重新扫描）…",
+                level.label()
+            )
+        } else {
+            format!("正在清理 {name} 的{} ...", level.label())
+        }
+        .into();
         cx.notify();
         self.clean_task = Some(cx.spawn(async move |this, cx| {
             let (result, infos) = cx
@@ -1103,7 +1575,20 @@ impl RutargetApp {
             cx.notify();
             return;
         }
-        self.status = format!("正在清理 {} 个项目的{} ...", targets.len(), level.label()).into();
+        let stopped = self.scanning;
+        if stopped {
+            self.stop_scan(cx);
+        }
+        self.status = if stopped {
+            format!(
+                "正在清理 {} 个项目的{}（已停止扫描，完成后请重新扫描）…",
+                targets.len(),
+                level.label()
+            )
+        } else {
+            format!("正在清理 {} 个项目的{} ...", targets.len(), level.label())
+        }
+        .into();
         cx.notify();
         self.clean_task = Some(cx.spawn(async move |this, cx| {
             let (freed, failures, infos) = cx
@@ -1345,6 +1830,30 @@ impl RutargetApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let dim = hsla(0., 0., 0.45, 1.);
+        // 扫描中的简短进度标签（点击可展开详情）
+        let scan_label: SharedString = self
+            .scan_progress
+            .as_ref()
+            .map(|handle| {
+                let p = handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match p.phase {
+                    ScanPhase::Discovering => format!(
+                        "正在发现项目 {} 个…（点击查看）",
+                        p.discovered
+                    )
+                    .into(),
+                    ScanPhase::Analyzing => format!(
+                        "正在统计 {}/{}（点击查看详情）",
+                        p.done,
+                        p.pending.max(p.done)
+                    )
+                    .into(),
+                    _ => "正在扫描…（点击查看）".into(),
+                }
+            })
+            .unwrap_or_else(|| "正在扫描…（点击查看）".into());
         div()
             .flex()
             .items_center()
@@ -1372,6 +1881,7 @@ impl RutargetApp {
                     .on_click(cx.listener(|this, _, _, cx| this.start_scan(cx))),
             )
             .when(self.scanning, |this| {
+                let detail_progress = self.scan_progress.clone();
                 this.child(
                     div()
                         .flex()
@@ -1379,10 +1889,23 @@ impl RutargetApp {
                         .gap(px(6.))
                         .child(Spinner::new().with_size(px(14.)))
                         .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0x2f6fed))
-                                .child(SharedString::from("正在扫描…")),
+                            // 点击"正在统计…"展开 Popover，查看阶段/进度/当前项目/耗时
+                            Popover::new("scan-progress-detail")
+                                .anchor(Anchor::BottomLeft)
+                                .trigger(
+                                    Button::new("scan-progress-trigger")
+                                        .ghost()
+                                        .small()
+                                        .label(scan_label.clone())
+                                        .icon(IconName::Info),
+                                )
+                                .content({
+                                    let handle = detail_progress.clone();
+                                    move |_, _, _| match &handle {
+                                        Some(h) => scan_detail_panel(h),
+                                        None => div().into_any_element(),
+                                    }
+                                }),
                         )
                         .child(
                             Button::new("stop-scan")
@@ -1686,7 +2209,15 @@ impl RutargetApp {
                         false,
                         cx,
                     ))
-                });
+                })
+                // 数据状态：本次 / 未变 / 刷新中 / 未刷新 / 未构建，悬停单元格看解释
+                .child(
+                    div()
+                        .w(px(64.))
+                        .text_xs()
+                        .text_color(hsla(0., 0., 0.45, 1.))
+                        .child(SharedString::from("状态")),
+                );
 
         let list = if visible.is_empty() {
             div()
@@ -1711,7 +2242,7 @@ impl RutargetApp {
                             SharedString::from(if self.scanning {
                                 "正在扫描项目，请稍候…"
                             } else if self.rows.is_empty() {
-                                "暂无项目。输入扫描根目录后点击「扫描」。"
+                                "暂无项目。添加扫描目录后点击「扫描」。"
                             } else {
                                 "没有符合条件的项目。"
                             }),
@@ -1739,6 +2270,7 @@ impl RutargetApp {
                                 let name = row.info.name.clone();
                                 let path = row.info.path.clone();
                                 let target_dir = row.info.target_dir.clone();
+                                let source = row.source;
                                 let size_text = format_size(row.info.target_size);
                                 let last_text = row
                                     .info
@@ -1802,6 +2334,20 @@ impl RutargetApp {
                                                 .text_color(dim)
                                                 .child(SharedString::from(last_text)),
                                         )
+                                    })
+                                    .child({
+                                        // 状态标签：悬停显示一句话解释，避免这类短标签看不懂
+                                        let label = source.label(this.scanning);
+                                        let hint = SharedString::from(source.hint(this.scanning));
+                                        div()
+                                            .id(("state", ix))
+                                            .w(px(64.))
+                                            .text_xs()
+                                            .text_color(source.color())
+                                            .child(SharedString::from(label))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(hint.clone()).build(window, cx)
+                                            })
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.detail_ix = Some(ix);
@@ -2130,7 +2676,13 @@ impl RutargetApp {
                                 cx,
                             ))
                             .when(!self.fold_breakdown, |this| this.children(breakdown))
-                            .child(kv("最后构建", last_text, 0., true)),
+                            .child(kv("最后构建", last_text, 0., true))
+                            .child(kv(
+                                "数据状态",
+                                row.source.label(self.scanning).to_string(),
+                                0.,
+                                true,
+                            )),
                     )
                     .child(
                         Card::new()
@@ -2243,7 +2795,7 @@ impl RutargetApp {
             )
             .into_any_element()
     }
-    /// 自绘标题栏：应用图标 + 名称 + 副标题 + 根目录/视图菜单（窗口按钮与拖拽由 TitleBar 提供）
+    /// 自绘标题栏：应用图标 + 名称 + 副标题 + 扫描目录/视图菜单（窗口按钮与拖拽由 TitleBar 提供）
     fn render_title_bar(&self, cx: &mut Context<Self>) -> TitleBar {
         let roots = self.root_paths();
         let known = self.known_roots.clone();
@@ -2251,12 +2803,13 @@ impl RutargetApp {
         let has_roots = !roots.is_empty();
         let columns = self.columns;
         let sort = self.sort;
+        let scan_depth = self.scan_depth;
         let this = cx.entity().downgrade();
 
         let roots_menu = Button::new("roots-menu")
             .ghost()
             .small()
-            .label("根目录")
+            .label("扫描目录")
             .icon(IconName::FolderClosed)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();
@@ -2276,13 +2829,13 @@ impl RutargetApp {
                             }),
                     );
 
-                    // 子菜单：已保存根目录，勾选状态 = 当前是否参与扫描
+                    // 子菜单：已保存的扫描目录，勾选状态 = 当前是否参与扫描
                     let known_sub = known.clone();
                     let roots_sub = roots.clone();
                     let this_sub = this.clone();
                     menu = menu.submenu_with_icon(
                         Some(IconName::Folder.into()),
-                        "已保存的根目录",
+                        "已保存的目录",
                         window,
                         cx,
                         move |menu, _, _| {
@@ -2314,6 +2867,39 @@ impl RutargetApp {
                         },
                     );
 
+                    // 子菜单：项目发现深度（默认 3 层，避免冷缓存下扫描整棵目录树）
+                    let depth_this = this.clone();
+                    menu = menu.submenu_with_icon(
+                        Some(IconName::FolderClosed.into()),
+                        format!("扫描深度（当前 {scan_depth} 层）"),
+                        window,
+                        cx,
+                        move |menu, _, _| {
+                            let mut menu = menu.max_w(px(320.));
+                            for (label, d) in [
+                                ("1 层 · 仅直接子项（最快）", 1usize),
+                                ("2 层", 2),
+                                ("3 层 · 推荐", 3),
+                                ("4 层", 4),
+                                ("6 层 · 较慢", 6),
+                                ("8 层 · 很慢，特殊需求才用", 8),
+                            ] {
+                                let this = depth_this.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label).checked(d == scan_depth).on_click(
+                                        move |_, _, cx| {
+                                            this.update(cx, |this, cx| {
+                                                this.set_scan_depth(d, cx)
+                                            })
+                                            .ok();
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        },
+                    );
+
                     menu.separator()
                         .item(
                             PopupMenuItem::new("立即扫描")
@@ -2327,7 +2913,7 @@ impl RutargetApp {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("清空根目录")
+                            PopupMenuItem::new("清空扫描目录")
                                 .icon(IconName::Delete)
                                 .danger(true)
                                 .disabled(!has_roots)

@@ -6,7 +6,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::fsutil::{normalize_separators, project_key};
 use crate::model::{HistoryEntry, ProjectInfo};
+use crate::scan_state::TargetCache;
 use crate::{Error, Result};
+
+/// 体积缓存存储在 settings 表中的键名
+const TARGET_CACHE_KEY: &str = "target_cache_v1";
 
 /// 项目最新快照（用于 `rutarget list` 与 GUI 列表）
 #[derive(Debug, Clone)]
@@ -224,6 +228,22 @@ impl Store {
             .exec(&mut db)
             .await?;
         Ok(())
+    }
+
+    /// 读取体积缓存（浅层指纹 -> 上次统计的大小/分解），损坏或缺失时返回空。
+    pub async fn target_cache(&self) -> TargetCache {
+        let text = self.setting(TARGET_CACHE_KEY).await.unwrap_or(None);
+        let Some(text) = text else {
+            return TargetCache::new();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// 写入体积缓存（覆盖式，调用方负责合并）。
+    pub async fn save_target_cache(&self, cache: &TargetCache) -> Result<()> {
+        let text = serde_json::to_string(cache)
+            .map_err(|err| Error::Message(format!("序列化体积缓存失败: {err}")))?;
+        self.set_setting(TARGET_CACHE_KEY, &text).await
     }
 
     /// 读取设置项
