@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 walkdir = "2"
 ignore = "0.4"
 
-# rgpui 1.9.0（feat/1.9.0 分支，本地 path 引用，支持热更新）
+# rgpui
 rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 serde = { version = "1", features = ["derive"] }
@@ -36,7 +36,7 @@ rutarget-scanner = { path = "crates/rutarget-scanner" }
 rutarget-analyzer = { path = "crates/rutarget-analyzer" }
 rutarget-cleaner = { path = "crates/rutarget-cleaner" }
 
-# 热更新开发 profile（rgpui dev serve 预检要求 inherits = "dev"）
+# 开发 profile（rgpui dev serve 预检要求 inherits = "dev"）
 [profile.rgpui-hot]
 inherits = "dev"
 
