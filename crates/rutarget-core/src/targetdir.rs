@@ -220,12 +220,17 @@ mod tests {
         .unwrap();
         assert_eq!(resolve(&root), root.join(".build-cache"));
 
+        // 绝对路径样例必须平台无关：Windows 盘符（D:/...）在 Linux 上会被
+        // Path::is_absolute() 判为相对路径，导致同一测试在 CI(Linux) 失败。
+        // 用 temp_dir() 拼一个本机绝对路径（单引号内原样写，无需转义反斜杠）。
+        let abs_target = std::env::temp_dir().join("rutarget-shared-cargo-target");
+        let abs_literal = abs_target.to_string_lossy();
         fs::write(
             root.join(".cargo/config.toml"),
-            "[build]\ntarget-dir = 'D:/shared-cargo-target'\n",
+            format!("[build]\ntarget-dir = '{abs_literal}'\n"),
         )
         .unwrap();
-        assert_eq!(resolve(&root), PathBuf::from("D:/shared-cargo-target"));
+        assert_eq!(resolve(&root), abs_target);
         let _ = fs::remove_dir_all(&root);
     }
 

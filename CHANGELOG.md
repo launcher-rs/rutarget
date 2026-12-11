@@ -12,7 +12,7 @@
 - **内置文档窗口**：「帮助 → 文档」内置运行原理、杀毒排除项指南、扫描性能基准三篇文档，Markdown 渲染、离线可读、与程序版本一致；支持选中复制、Ctrl+A、长内容自动换行。
 - **官方 cargo clean 入口**：清理菜单新增「官方 cargo clean（等待锁）」，与其他不等待锁的内置清理模式区分开。
 - **多 target 目录识别**：区分 `target`、`target-fresh` 等多个 target 目录并分别统计（0.1.0 后补）。
-- **CI 与多平台发布**：GitHub Actions 跑 CI，打 `v*` 标签自动构建 Windows / Linux / macOS 三平台安装包；README 补齐 CI、版本、许可证、平台等徽章。
+- **CI 与发布**：GitHub Actions 跑 CI（格式、clippy、单元测试）；打 `v*` 标签自动构建 Windows 安装包，发布说明从本 CHANGELOG 对应版本段落读取；README 补齐 CI、版本、许可证、平台等徽章。
 - **运行原理文档**：`docs/how-it-works.md` 说明两阶段扫描、浅层指纹缓存、清理链路与设计取舍，README 与帮助文档同步接入。
 - **杀毒排除项研究文档**：`docs/antivirus-exclusions.md` 给出 Defender / 火绒 / Windows Search / Everything 的定位方法与手动排除步骤，并附本机实测结论。
 
@@ -26,6 +26,7 @@
 - **菜单遮挡修复**：标题栏「扫描目录 / 视图 / 帮助」子菜单、扫描中的「查看详情」Popover、多选后的「清理选中」菜单，去掉固定锚点与宽度限制，改由框架自动避让，避免弹出层盖住父级。
 - **版本管理**：workspace 统一版本 0.1.0 → 0.2.0，rgpui 依赖保持 `feat/1.9.0` 分支不动。
 - **代码质量**：全工作区 `cargo clippy --all-targets -- -D warnings` 零告警通过。
+- **CI 测试修复**：`target-dir` 单元测试原用 Windows 盘符路径作绝对路径样例，在 Linux CI 上被判为相对路径而失败；改用平台无关的 `temp_dir()` 绝对路径，Linux/Windows 一致通过。
 
 ### 修复
 
