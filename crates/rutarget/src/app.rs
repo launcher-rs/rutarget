@@ -17,8 +17,8 @@ use rgpui::{
     prelude::*, px, rgb, size, uniform_list,
 };
 
-use rutarget_cleaner::{CleanLevel, clean_detailed, detect_in_use};
-use rutarget_core::format::{format_date, format_relative_time, format_size};
+use rutarget_cleaner::{CleanLevel, clean_detailed_with_progress, detect_in_use};
+use rutarget_core::format::{format_count, format_date, format_relative_time, format_size};
 use rutarget_core::fsutil::project_key;
 use rutarget_core::scan_state::{
     ProgressHandle, ScanPhase, TargetCache, new_progress as make_progress,
@@ -34,6 +34,96 @@ fn project_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 清理进度快照：当前项目已删字节/文件数与预计总量，用于状态栏文案和进度条。
+#[derive(Clone)]
+struct CleanProgress {
+    /// 当前第几个（1 起，0 表示还没开始）
+    index: usize,
+    /// 队列里共几个项目
+    total: usize,
+    /// 当前项目名
+    name: String,
+    /// 当前项目已释放字节
+    freed: u64,
+    /// 当前项目预计可释放字节（分母；已知 target 大小时才有意义）
+    expected: u64,
+    /// 当前项目已删除文件数
+    files: u64,
+    /// 当前项目 target 里的文件总数（扫描时统计，0 表示未知）
+    files_total: u64,
+    /// 本项清理开始时刻（用于算速度与剩余时间）
+    started: std::time::Instant,
+}
+
+impl CleanProgress {
+    /// 进度百分比 0.0~1.0。
+    ///
+    /// 优先用「文件数」：删 7 GB 但只有几千个文件时字节进度会一次跳很多，
+    /// 文件数进度更平滑；没有文件总数时才退回字节进度。
+    fn ratio(&self) -> Option<f32> {
+        if self.files_total > 0 {
+            return Some((self.files as f32 / self.files_total as f32).clamp(0.0, 1.0));
+        }
+        (self.expected > 0).then(|| (self.freed as f32 / self.expected as f32).clamp(0.0, 1.0))
+    }
+}
+
+/// 清理进行中的状态栏文案，例如
+/// `正在清理 3/12：audio-cpp-rs · 36%（8,512/23,612 个文件）· 1.2/7.4 GB · 剩约 40 秒`
+fn clean_status_text(p: &CleanProgress, freed_total: u64) -> String {
+    let mut text = if p.total > 1 {
+        format!("正在清理 {}/{}：{}", p.index, p.total, p.name)
+    } else {
+        format!("正在清理 {}", p.name)
+    };
+    if let Some(ratio) = p.ratio() {
+        text.push_str(&format!(" · {}%", (ratio * 100.0).round() as u32));
+    }
+    if p.files_total > 0 {
+        text.push_str(&format!(
+            "（{}/{} 个文件）",
+            format_count(p.files),
+            format_count(p.files_total)
+        ));
+    }
+    if p.expected > 0 {
+        text.push_str(&format!(
+            " · {}/{}",
+            format_size(p.freed),
+            format_size(p.expected)
+        ));
+    } else {
+        text.push_str(&format!(" · 已释放 {}", format_size(p.freed)));
+    }
+    // 速度与剩余时间：让用户知道还要多久，而不是干等
+    let elapsed = p.started.elapsed().as_secs_f64();
+    if elapsed > 1.0 && p.files > 0 && p.files_total > p.files {
+        let rate = p.files as f64 / elapsed;
+        let remain = (p.files_total - p.files) as f64 / rate.max(1.0);
+        if rate >= 1.0 {
+            text.push_str(&format!(" · {:.0} 个文件/秒", rate));
+        }
+        if remain >= 1.0 {
+            text.push_str(&format!(" · 剩约 {}", format_duration(remain as u64)));
+        }
+    }
+    if p.total > 1 && freed_total > 0 {
+        text.push_str(&format!(" · 累计 {}", format_size(freed_total)));
+    }
+    text
+}
+
+/// 秒数转「40 秒」「3 分 20 秒」「1 小时 5 分」
+fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs < 3600 {
+        format!("{} 分 {} 秒", secs / 60, secs % 60)
+    } else {
+        format!("{} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
+    }
 }
 
 /// 拆分根目录文本（支持 `;`、`；`、换行分隔，去重）
@@ -763,6 +853,10 @@ pub struct RutargetApp {
     /// 清理任务（只保留最新一个，仅用于生命周期；不要用 drop 取消——
     /// 取消会跳过收尾逻辑，导致清理标记残留、行一直停在「清理中」）
     clean_task: Option<Task<()>>,
+    /// 清理进度（None 表示没有清理在跑），驱动状态栏文案与进度条
+    clean_progress: Option<CleanProgress>,
+    /// 正在后台补算文件数的项目 key（旧缓存没有文件数，点开详情时补算一次）
+    file_count_pending: Option<String>,
     /// 设置持久化任务（持有防 drop 取消）
     settings_task: Option<Task<()>>,
     /// 详情面板滚动句柄
@@ -911,6 +1005,7 @@ impl RutargetApp {
                     // 历史库未保存 target-shim 等目录，后台扫描完成后会补全
                     target_dirs: Vec::new(),
                     target_size: s.size,
+                    file_count: 0,
                     breakdown: None,
                     target_breakdowns: Vec::new(),
                     last_build: s.last_build,
@@ -949,6 +1044,8 @@ impl RutargetApp {
             )),
             target_cache,
             clean_task: None,
+            clean_progress: None,
+            file_count_pending: None,
             settings_task: None,
             detail_scroll: ScrollHandle::new(),
             list_scroll: UniformListScrollHandle::new(),
@@ -1287,6 +1384,7 @@ impl RutargetApp {
                     target_dir: None,
                     target_dirs: Vec::new(),
                     target_size: 0,
+                    file_count: 0,
                     breakdown: None,
                     target_breakdowns: Vec::new(),
                     last_build: None,
@@ -1567,6 +1665,7 @@ impl RutargetApp {
                                 target_dir: None,
                                 target_dirs: Vec::new(),
                                 target_size: 0,
+                                file_count: 0,
                                 breakdown: None,
                                 target_breakdowns: Vec::new(),
                                 last_build: None,
@@ -1919,6 +2018,57 @@ impl RutargetApp {
         .detach();
     }
 
+    /// 详情面板需要「文件数」：旧版本缓存里没有这个字段（读到 0），
+    /// 打开详情时在后台补算一次，只遍历不计体积，不阻塞界面。
+    fn ensure_file_count(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(ix) else {
+            return;
+        };
+        if row.info.file_count > 0 || row.info.target_size == 0 || row.info.target_dirs.is_empty() {
+            return;
+        }
+        let key = project_key(&row.info.path);
+        if self.file_count_pending.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let dirs = row.info.target_dirs.clone();
+        self.file_count_pending = Some(key.clone());
+        cx.spawn(async move |this, cx| {
+            let count = cx
+                .background_spawn(async move {
+                    let cancel = CancelToken::default();
+                    let mut total = 0u64;
+                    for dir in &dirs {
+                        let mut latest = None;
+                        let (_, files) =
+                            rutarget_core::fsutil::directory_stats_cancellable_with_progress(
+                                dir,
+                                &mut latest,
+                                &cancel,
+                                None,
+                                None,
+                            );
+                        total += files;
+                    }
+                    total
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.file_count_pending = None;
+                if let Some(row) = this
+                    .rows
+                    .iter_mut()
+                    .find(|r| project_key(&r.info.path) == key)
+                {
+                    row.info.file_count = count;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 用定向重算结果原地更新对应行（保持排序与选中），并记录快照
     fn apply_infos(&mut self, infos: Vec<ProjectInfo>, cx: &mut Context<Self>) {
         let mut updated = Vec::with_capacity(infos.len());
@@ -1939,78 +2089,13 @@ impl RutargetApp {
         cx.notify();
     }
 
-    /// 清理单个项目；完成后重算该项目大小。扫描中也可清理：扫描会跳过正在清理的项目，避免竞争。
+    /// 清理单个项目
     fn start_clean(&mut self, ix: usize, level: CleanLevel, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(ix) else {
             return;
         };
         let path = row.info.path.clone();
-        let name = row.info.name.clone();
-        let key = project_key(&path);
-        if let Ok(mut g) = self.scan_cleaning_keys.lock() {
-            g.insert(key.clone());
-        }
-        if let Some(row) = self
-            .rows
-            .iter_mut()
-            .find(|r| project_key(&r.info.path) == key)
-        {
-            row.source = DataState::Cleaning;
-            // 丢掉扫描残留的实时值，否则状态列会同时显示「清理中」和「统计中」
-            row.live_size = None;
-        }
-        self.status = format!("正在清理 {name} 的{} ...", level.label()).into();
-        cx.notify();
-        let cleaning_keys = self.scan_cleaning_keys.clone();
-        // 上一个清理任务不要 drop（drop 会取消它）：取消会跳过收尾逻辑，
-        // 清理标记残留、行会永远停在「清理中」。
-        if let Some(prev) = self.clean_task.take() {
-            prev.detach();
-        }
-        self.clean_task = Some(cx.spawn(async move |this, cx| {
-            let (result, infos) = cx
-                .background_spawn(async move {
-                    let result = clean_detailed(&path, level);
-                    let infos = Scanner::new().scan_projects(&[path]);
-                    (result, infos)
-                })
-                .await;
-            if let Ok(mut g) = cleaning_keys.lock() {
-                g.remove(&key);
-            }
-            this.update(cx, |this, cx| {
-                let total: u64 = this.rows.iter().map(|r| r.info.target_size).sum();
-                let ok = result.is_ok();
-                this.status = match result {
-                    Ok(outcome) => {
-                        let mut text = format!(
-                            "已释放 {}（{}）· target 合计 {}",
-                            format_size(outcome.freed),
-                            level.label(),
-                            format_size(total)
-                        );
-                        text.push_str(&format_clean_failures(&outcome.failures));
-                        text
-                    }
-                    Err(err) => format!("清理失败: {err}"),
-                }
-                .into();
-                this.apply_infos(infos, cx);
-                if let Some(row) = this
-                    .rows
-                    .iter_mut()
-                    .find(|r| project_key(&r.info.path) == key)
-                {
-                    row.source = if ok {
-                        DataState::Cleaned
-                    } else {
-                        DataState::Scanned
-                    };
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
+        self.start_clean_queue(vec![path], level, cx);
     }
 
     /// 批量清理勾选项目：按列表顺序逐个清理，状态依次为「等待清理 → 清理中 → 已清理」。
@@ -2030,7 +2115,40 @@ impl RutargetApp {
             cx.notify();
             return;
         }
+        self.start_clean_queue(targets, level, cx);
+    }
+
+    /// 清理队列：逐个项目删除，边删边把「已释放 / 预计」写回界面驱动进度条。
+    fn start_clean_queue(
+        &mut self,
+        targets: Vec<PathBuf>,
+        level: CleanLevel,
+        cx: &mut Context<Self>,
+    ) {
+        let total = targets.len();
         let keys: Vec<String> = targets.iter().map(|p| project_key(p)).collect();
+        // 进度分母：target 大小（字节）与 target 里的文件数（扫描时已统计）。
+        // 文件数没有时退回字节进度。
+        let expected: Vec<u64> = targets
+            .iter()
+            .map(|p| {
+                self.rows
+                    .iter()
+                    .find(|r| project_key(&r.info.path) == project_key(p))
+                    .map(|r| r.info.target_size)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let expected_files: Vec<u64> = targets
+            .iter()
+            .map(|p| {
+                self.rows
+                    .iter()
+                    .find(|r| project_key(&r.info.path) == project_key(p))
+                    .map(|r| r.info.file_count)
+                    .unwrap_or(0)
+            })
+            .collect();
         if let Ok(mut g) = self.scan_cleaning_keys.lock() {
             for k in &keys {
                 g.insert(k.clone());
@@ -2050,13 +2168,22 @@ impl RutargetApp {
                 }
             }
         }
-        self.status = format!(
-            "正在清理 1/{}：{}（{}）…",
-            targets.len(),
-            project_name(&targets[0]),
-            level.label()
-        )
-        .into();
+        let first_name = project_name(&targets[0]);
+        self.status = if total == 1 {
+            format!("正在清理 {first_name}（{}）…", level.label()).into()
+        } else {
+            format!("正在清理 1/{total}：{first_name}（{}）…", level.label()).into()
+        };
+        self.clean_progress = Some(CleanProgress {
+            index: 1,
+            total,
+            name: first_name,
+            freed: 0,
+            expected: expected[0],
+            files: 0,
+            files_total: expected_files[0],
+            started: std::time::Instant::now(),
+        });
         cx.notify();
         let cleaning_keys = self.scan_cleaning_keys.clone();
         // 上一个清理任务不要 drop（drop 会取消它）：取消会跳过收尾逻辑，
@@ -2064,7 +2191,6 @@ impl RutargetApp {
         if let Some(prev) = self.clean_task.take() {
             prev.detach();
         }
-        let total = targets.len();
         self.clean_task = Some(cx.spawn(async move |this, cx| {
             let mut freed_total = 0u64;
             let mut failures: Vec<rutarget_cleaner::CleanFailure> = Vec::new();
@@ -2072,6 +2198,8 @@ impl RutargetApp {
             for (ix, path) in targets.iter().enumerate() {
                 let key = keys[ix].clone();
                 let name = project_name(path);
+                let expect = expected[ix];
+                let expect_files = expected_files[ix];
                 // 进入本项：标记「清理中」，状态栏显示第几个以及当前项目
                 {
                     let key = key.clone();
@@ -2082,28 +2210,96 @@ impl RutargetApp {
                                 row.source = DataState::Cleaning;
                             }
                         }
-                        this.status = format!(
-                            "正在清理 {}/{}：{}（{}）· 已释放 {}",
-                            ix + 1,
+                        this.clean_progress = Some(CleanProgress {
+                            index: ix + 1,
                             total,
-                            name,
-                            level.label(),
-                            format_size(freed_total)
-                        )
-                        .into();
+                            name: name.clone(),
+                            freed: 0,
+                            expected: expect,
+                            files: 0,
+                            files_total: expect_files,
+                            started: std::time::Instant::now(),
+                        });
+                        let text = this
+                            .clean_progress
+                            .as_ref()
+                            .map(|p| clean_status_text(p, freed_total))
+                            .unwrap_or_default();
+                        this.status = text.into();
                         cx.notify();
                     })
                     .ok();
                 }
+                // 后台删，前台每 120ms 读一次累计字节/文件数刷新进度条
+                let live = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let live_files = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let live_bg = live.clone();
+                let live_files_bg = live_files.clone();
+                let finished_bg = finished.clone();
                 let clean_path = path.clone();
                 let scan_path = path.clone();
-                let (result, infos) = cx
-                    .background_spawn(async move {
-                        let result = clean_detailed(&clean_path, level);
-                        let infos = Scanner::new().scan_projects(std::slice::from_ref(&scan_path));
-                        (result, infos)
+                let bg = cx.background_spawn(async move {
+                    let result = clean_detailed_with_progress(
+                        &clean_path,
+                        level,
+                        &mut |delta, delta_files| {
+                            live_bg.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+                            live_files_bg
+                                .fetch_add(delta_files, std::sync::atomic::Ordering::Relaxed);
+                        },
+                    );
+                    // 删除结束就放行轮询，之后的重新统计体积单独提示，
+                    // 免得大 target 被清成空目录后还要再走一遍时看起来像卡住
+                    finished_bg.store(true, std::sync::atomic::Ordering::Release);
+                    let infos = Scanner::new().scan_projects(std::slice::from_ref(&scan_path));
+                    (result, infos)
+                });
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let freed = live.load(std::sync::atomic::Ordering::Relaxed);
+                    let files = live_files.load(std::sync::atomic::Ordering::Relaxed);
+                    let last = finished.load(std::sync::atomic::Ordering::Acquire);
+                    this.update(cx, |this, cx| {
+                        let text = if let Some(p) = &mut this.clean_progress {
+                            p.freed = freed;
+                            p.files = files;
+                            clean_status_text(p, freed_total)
+                        } else {
+                            clean_status_text(
+                                &CleanProgress {
+                                    index: ix + 1,
+                                    total,
+                                    name: name.clone(),
+                                    freed,
+                                    expected: expect,
+                                    files,
+                                    files_total: expect_files,
+                                    started: std::time::Instant::now(),
+                                },
+                                freed_total,
+                            )
+                        };
+                        this.status = text.into();
+                        cx.notify();
                     })
-                    .await;
+                    .ok();
+                    if last {
+                        break;
+                    }
+                }
+                // 换进度条状态：删除完了，接下来是重新统计体积
+                {
+                    let name = name.clone();
+                    this.update(cx, |this, cx| {
+                        this.status = format!("已删除 {name} 的 target，正在重新统计体积…").into();
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                let (result, infos) = bg.await;
                 let (freed, failure_list, failed) = match &result {
                     Ok(outcome) => (outcome.freed, outcome.failures.clone(), None),
                     Err(err) => (0, Vec::new(), Some(err.to_string())),
@@ -2132,12 +2328,22 @@ impl RutargetApp {
                                 DataState::Cleaned
                             };
                             row.live_size = None;
+                            // 清理完成后取消勾选，避免下次误操作同一批
+                            row.selected = false;
                         }
-                        let mut text = format!(
-                            "已清理 {done}/{total}：{name} · 释放 {}（累计 {}）",
-                            format_size(freed),
-                            format_size(freed_total)
-                        );
+                        let mut text = if total == 1 {
+                            format!(
+                                "已清理 {name} · 释放 {}（{}）",
+                                format_size(freed),
+                                level.label()
+                            )
+                        } else {
+                            format!(
+                                "已清理 {done}/{total}：{name} · 释放 {}（累计 {}）",
+                                format_size(freed),
+                                format_size(freed_total)
+                            )
+                        };
                         if let Some(err) = &failed {
                             text.push_str(&format!(" ⚠ 清理失败：{err}"));
                         }
@@ -2147,13 +2353,22 @@ impl RutargetApp {
                     .ok();
                 }
             }
-            // 收尾：汇总本次释放量与失败诊断
+            // 收尾：清掉进度条并汇总本次释放量与失败诊断
             this.update(cx, |this, cx| {
-                let mut text = format!(
-                    "清理完成 {done}/{total} 个项目 · 共释放 {}（{}）",
-                    format_size(freed_total),
-                    level.label()
-                );
+                this.clean_progress = None;
+                let mut text = if total == 1 {
+                    format!(
+                        "清理完成 · 共释放 {}（{}）",
+                        format_size(freed_total),
+                        level.label()
+                    )
+                } else {
+                    format!(
+                        "清理完成 {done}/{total} 个项目 · 共释放 {}（{}）",
+                        format_size(freed_total),
+                        level.label()
+                    )
+                };
                 text.push_str(&format_clean_failures(&failures));
                 this.status = text.into();
                 cx.notify();
@@ -2161,6 +2376,7 @@ impl RutargetApp {
             .ok();
         }));
     }
+
     fn toggle_selected(&mut self, ix: usize, on: bool, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.get_mut(ix) {
             row.selected = on;
@@ -2962,6 +3178,7 @@ impl RutargetApp {
                                         this.detail_ix = Some(ix);
                                         this.reset_detail_scroll();
                                         this.refresh_history(cx);
+                                        this.ensure_file_count(ix, cx);
                                         cx.notify();
                                     }));
                                 // 右键目标行已被选中且选中不止一行：菜单作用于整组选中项
@@ -3235,6 +3452,18 @@ impl RutargetApp {
         match &info.breakdown {
             Some(b) => {
                 breakdown.push(kv("target 合计", format_size(b.total), 0., false));
+                // 文件数：统计大小时顺带累计。旧缓存没有这项，点开详情时后台补算，
+                // 补算期间显示「统计中…」而不是空白。
+                if info.file_count > 0 {
+                    breakdown.push(kv(
+                        "文件数",
+                        format!("{} 个", format_count(info.file_count)),
+                        0.,
+                        false,
+                    ));
+                } else if info.target_size > 0 {
+                    breakdown.push(kv("文件数", "统计中…".to_string(), 0., true));
+                }
                 if info.target_breakdowns.len() > 1 {
                     for td in &info.target_breakdowns {
                         let dir_name = td
@@ -3891,6 +4120,11 @@ impl Render for RutargetApp {
             .filter(|r| r.selected)
             .map(|r| r.info.target_size)
             .sum();
+        // 清理进度条所需数据（只在清理进行中且有分母时存在）
+        let clean_bar = self.clean_progress.as_ref().and_then(|p| {
+            p.ratio()
+                .map(|ratio| (ratio, p.name.clone(), p.index, p.total))
+        });
 
         div()
             .id("app-root")
@@ -3923,6 +4157,30 @@ impl Render for RutargetApp {
                     ),
             )
             .child(self.render_status_bar())
+            // 清理进度条：紧贴状态栏上方，只在清理进行中显示
+            .when_some(clean_bar, |this, (ratio, name, index, total)| {
+                this.child(
+                    div()
+                        .id("clean-progress")
+                        .h(px(3.))
+                        .w_full()
+                        .flex()
+                        .bg(rgb(0xe3e6ee))
+                        .child(div().h_full().flex_grow(ratio.max(0.001)).bg(hsla(
+                            28. / 360.,
+                            0.90,
+                            0.48,
+                            1.,
+                        )))
+                        .child(div().h_full().flex_grow((1.0 - ratio).max(0.001)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(format!(
+                                "正在清理 {name}（第 {index}/{total} 个）"
+                            )))
+                            .build(window, cx)
+                        }),
+                )
+            })
             // rgpui 的对话框层需由用户视图手动挂载（Root 自身不渲染）
             .when_some(Root::render_dialog_layer(window, cx), |this, layer| {
                 this.child(layer)

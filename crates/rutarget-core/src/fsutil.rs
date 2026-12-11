@@ -70,11 +70,26 @@ pub fn directory_size_with_mtime_cancellable_with_progress(
     cancel: &CancelToken,
     live: Option<&AtomicU64>,
 ) -> u64 {
+    directory_stats_cancellable_with_progress(path, latest, cancel, live, None).0
+}
+
+/// 目录统计结果：(总字节数, 文件数)。
+///
+/// `live` 累加已遍历字节、`files` 累加已遍历文件数，两者都只用于 UI 实时显示；
+/// 传入 `None` 时不影响统计结果。
+pub fn directory_stats_cancellable_with_progress(
+    path: &Path,
+    latest: &mut Option<SystemTime>,
+    cancel: &CancelToken,
+    live: Option<&AtomicU64>,
+    files: Option<&AtomicU64>,
+) -> (u64, u64) {
     if cancel.is_cancelled() {
-        return 0;
+        return (0, 0);
     }
 
     let total = Arc::new(AtomicU64::new(0));
+    let file_count = Arc::new(AtomicU64::new(0));
     let latest_secs = Arc::new(AtomicU64::new(0));
     let cancelled = Arc::new(AtomicBool::new(false));
 
@@ -89,13 +104,16 @@ pub fn directory_size_with_mtime_cancellable_with_progress(
         .build_parallel();
 
     let total_ref = Arc::clone(&total);
+    let file_count_ref = Arc::clone(&file_count);
     let latest_ref = Arc::clone(&latest_secs);
     let cancelled_ref = Arc::clone(&cancelled);
     let cancel_ref = cancel.clone();
     let live_ref = live;
+    let files_ref = files;
 
     walker.run(|| {
         let total = Arc::clone(&total_ref);
+        let file_count = Arc::clone(&file_count_ref);
         let latest_secs = Arc::clone(&latest_ref);
         let cancelled = Arc::clone(&cancelled_ref);
         let cancel = cancel_ref.clone();
@@ -123,9 +141,13 @@ pub fn directory_size_with_mtime_cancellable_with_progress(
             if file_type.is_file() {
                 let len = meta.len();
                 total.fetch_add(len, Ordering::Relaxed);
+                file_count.fetch_add(1, Ordering::Relaxed);
                 // 实时进度：只累加，不影响最终统计结果
                 if let Some(live) = live_ref {
                     live.fetch_add(len, Ordering::Relaxed);
+                }
+                if let Some(files) = files_ref {
+                    files.fetch_add(1, Ordering::Relaxed);
                 }
             }
 
@@ -160,7 +182,10 @@ pub fn directory_size_with_mtime_cancellable_with_progress(
         }
     }
 
-    total.load(Ordering::Relaxed)
+    (
+        total.load(Ordering::Relaxed),
+        file_count.load(Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]

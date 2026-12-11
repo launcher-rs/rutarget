@@ -79,6 +79,8 @@ pub struct ProjectInfo {
     /// 所有 target 目录的大小合计（字节），未构建为 0
     /// 所有 target 目录大小合计（字节）
     pub target_size: u64,
+    /// 所有 target 目录里的文件数量（统计大小时顺带累计，未构建为 0）
+    pub file_count: u64,
     /// 总空间分解（合并所有 target 目录）
     pub breakdown: Option<TargetBreakdown>,
     /// 各 target 目录的分解（多个 target 时用于分开展示）

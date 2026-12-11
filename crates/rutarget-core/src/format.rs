@@ -20,6 +20,19 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// 千分位数字："1,234,567"
+pub fn format_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (ix, ch) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// 相对时间："刚刚" / "5 分钟前" / "3 小时前" / "昨天" / "3 天前" / 具体日期
 pub fn format_relative_time(time: SystemTime) -> String {
     let Ok(elapsed) = SystemTime::now().duration_since(time) else {

@@ -1,18 +1,15 @@
 //! rutarget-cleaner：target 空间安全清理。
 //!
 //! 清理只删除项目 `target` 目录内的构建产物，永不触碰源码。
-//! 四个级别由轻到重：Incremental（增量缓存）→ Debug → Release → All（cargo clean）。
+//! 四个级别由轻到重：Incremental（增量缓存）→ Debug → Release → All（全部构建产物）。
 
 pub mod diagnose;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::SystemTime;
 
 pub use diagnose::{CleanFailure, FailureKind, detect_in_use};
-use rutarget_core::fsutil::directory_size_with_mtime;
+use rutarget_core::Result;
 use rutarget_core::targetdir;
-use rutarget_core::{Error, Result};
 
 /// 清理级别
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +20,7 @@ pub enum CleanLevel {
     Debug,
     /// 删 release 系构建产物
     Release,
-    /// 等价 cargo clean：删除全部构建产物
+    /// 删除全部构建产物（等价 cargo clean，但按字节统计，可给出实时进度）
     All,
 }
 
@@ -34,7 +31,7 @@ impl CleanLevel {
             CleanLevel::Incremental => "incremental 缓存",
             CleanLevel::Debug => "debug 产物",
             CleanLevel::Release => "release 产物",
-            CleanLevel::All => "全部产物（cargo clean）",
+            CleanLevel::All => "全部产物",
         }
     }
 }
@@ -44,6 +41,8 @@ impl CleanLevel {
 pub struct CleanResult {
     /// 已释放的字节数（失败项为 0，只统计确认删除成功的部分）
     pub freed: u64,
+    /// 已删除的文件数量（用于按文件数展示进度）
+    pub files: u64,
     /// 无法删除的条目（含原因分类与可操作建议）
     pub failures: Vec<CleanFailure>,
 }
@@ -64,9 +63,21 @@ pub fn clean(project_path: &Path, level: CleanLevel) -> Result<u64> {
 
 /// 带诊断的清理：返回释放空间与每条失败的原因分类。
 ///
-/// 单个目录删除失败不会中断其余目录；cargo clean 失败时降级为手动删除
-/// 各 profile 目录，尽量释放空间并如实报告失败项。
+/// 单个目录删除失败不会中断其余目录，尽量释放空间并如实报告失败项。
 pub fn clean_detailed(project_path: &Path, level: CleanLevel) -> Result<CleanResult> {
+    clean_detailed_with_progress(project_path, level, &mut |_, _| {})
+}
+
+/// 带进度回调的清理：`on_freed` 在删除过程中被反复调用，参数是**本次调用新增**
+/// 释放的 (字节数, 文件数)，调用方累加即得已释放总量，可据此驱动进度。
+///
+/// 不调用 `cargo clean` 子进程：那会去抢 target 目录锁，一旦有别处的 `cargo build`
+/// 正在跑就会一直等锁，看起来像卡死。这里直接删目录，遇到被占用的文件只记录并跳过。
+pub fn clean_detailed_with_progress(
+    project_path: &Path,
+    level: CleanLevel,
+    on_freed: &mut dyn FnMut(u64, u64),
+) -> Result<CleanResult> {
     // target 与 target-shim 等目录都要清理；all() 只把带 Cargo 产物标记的
     // target-* 目录算进来，普通的同名前缀目录不会误删。
     let targets: Vec<PathBuf> = targetdir::all(project_path)
@@ -76,35 +87,44 @@ pub fn clean_detailed(project_path: &Path, level: CleanLevel) -> Result<CleanRes
     if targets.is_empty() {
         return Ok(CleanResult::default());
     }
+    let mut result = CleanResult::default();
     match level {
         CleanLevel::Incremental => {
-            let mut result = CleanResult::default();
             for target in &targets {
-                merge_result(&mut result, remove_incremental(target));
+                merge_result(&mut result, remove_incremental(target, on_freed));
             }
-            Ok(result)
         }
         CleanLevel::Debug => {
-            let mut result = CleanResult::default();
             for target in &targets {
-                merge_result(&mut result, remove_named_profiles(target, "debug"));
+                merge_result(
+                    &mut result,
+                    remove_named_profiles(target, "debug", on_freed),
+                );
             }
-            Ok(result)
         }
         CleanLevel::Release => {
-            let mut result = CleanResult::default();
             for target in &targets {
-                merge_result(&mut result, remove_named_profiles(target, "release"));
+                merge_result(
+                    &mut result,
+                    remove_named_profiles(target, "release", on_freed),
+                );
             }
-            Ok(result)
         }
-        CleanLevel::All => clean_all(project_path, &targets),
+        CleanLevel::All => {
+            // 整棵删除每个 target 目录，等价 cargo clean 的效果；
+            // 逐文件累加字节，便于界面显示「已释放 / 总量」的实时进度。
+            for target in &targets {
+                merge_result(&mut result, remove_if_dir_progress(target, on_freed));
+            }
+        }
     }
+    Ok(result)
 }
 
 /// 合并多个 target 目录的清理结果
 fn merge_result(total: &mut CleanResult, part: CleanResult) {
     total.freed += part.freed;
+    total.files += part.files;
     total.failures.extend(part.failures);
 }
 
@@ -112,19 +132,28 @@ fn merge_result(total: &mut CleanResult, part: CleanResult) {
 ///
 /// 只认构建产物目录（父目录含 deps/build/.fingerprint 或就是 target 根）下的
 /// incremental，避免误删 package 源码解包目录里的同名文件夹。
-fn remove_incremental(target: &Path) -> CleanResult {
+fn remove_incremental(target: &Path, on_freed: &mut dyn FnMut(u64, u64)) -> CleanResult {
     let mut result = CleanResult::default();
     // target 根（旧布局）
-    remove_if_dir(&target.join("incremental"), &mut result);
+    merge_result(
+        &mut result,
+        remove_if_dir_progress(&target.join("incremental"), on_freed),
+    );
     // 一级目录（profile 或 <triple>）
     for path in read_dirs(target) {
         if is_profile_parent(&path) {
-            remove_if_dir(&path.join("incremental"), &mut result);
+            merge_result(
+                &mut result,
+                remove_if_dir_progress(&path.join("incremental"), on_freed),
+            );
         } else if is_triple_dir(&path) {
             // <triple> 再下一级（package 等杂项目录不深入，避免误删源码）
             for sub in read_dirs(&path) {
                 if is_profile_parent(&sub) {
-                    remove_if_dir(&sub.join("incremental"), &mut result);
+                    merge_result(
+                        &mut result,
+                        remove_if_dir_progress(&sub.join("incremental"), on_freed),
+                    );
                 }
             }
         }
@@ -133,102 +162,25 @@ fn remove_incremental(target: &Path) -> CleanResult {
 }
 
 /// 删除 target 下所有名为 `name` 的构建产物目录（含 `<triple>/name`）
-fn remove_named_profiles(target: &Path, name: &str) -> CleanResult {
+fn remove_named_profiles(
+    target: &Path,
+    name: &str,
+    on_freed: &mut dyn FnMut(u64, u64),
+) -> CleanResult {
     let mut result = CleanResult::default();
-    remove_if_dir(&target.join(name), &mut result);
+    merge_result(
+        &mut result,
+        remove_if_dir_progress(&target.join(name), on_freed),
+    );
     for path in read_dirs(target) {
         if is_triple_dir(&path) {
-            remove_if_dir(&path.join(name), &mut result);
+            merge_result(
+                &mut result,
+                remove_if_dir_progress(&path.join(name), on_freed),
+            );
         }
     }
     result
-}
-
-/// 等价 cargo clean：在项目目录运行 cargo clean。
-///
-/// cargo clean 失败（常见于个别文件被占用或文件系统损坏）时降级为手动删除
-/// 各 profile 目录，尽量释放空间，并如实携带每条失败诊断。
-fn clean_all(project_path: &Path, targets: &[PathBuf]) -> Result<CleanResult> {
-    let mut total_before = 0u64;
-    for target in targets {
-        let mut latest = None;
-        total_before += directory_size_with_mtime(target, &mut latest);
-    }
-
-    // 主目录直接 cargo clean；额外目录通过 CARGO_TARGET_DIR 指定，
-    // 避免只清掉 target 而漏掉 target-shim 里的自定义 profile。
-    let mut cargo_failures = Vec::new();
-    for (ix, target) in targets.iter().enumerate() {
-        let mut cmd = Command::new("cargo");
-        cmd.arg("clean").current_dir(project_path);
-        // GUI 程序里启动子进程默认会闪一个控制台窗口，这里强制隐藏
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            /// `CREATE_NO_WINDOW`：不新建控制台窗口
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if ix > 0 {
-            cmd.env("CARGO_TARGET_DIR", target);
-        }
-        let output = cmd
-            .output()
-            .map_err(|err| Error::Message(format!("无法运行 cargo clean: {err}")))?;
-        if output.status.success() {
-            continue;
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = if stderr.trim().is_empty() {
-            format!("cargo clean 失败（退出码 {}）", output.status)
-        } else {
-            stderr.trim().to_string()
-        };
-        cargo_failures.push(CleanFailure {
-            path: diagnose::failed_path(&message).unwrap_or_else(|| target.clone()),
-            kind: diagnose::classify_failure(&message),
-            message,
-        });
-    }
-    if cargo_failures.is_empty() {
-        return Ok(CleanResult {
-            freed: total_before,
-            failures: Vec::new(),
-        });
-    }
-
-    // 降级：手动删除各 profile 目录，绕开 cargo clean 遇错即停的行为
-    let mut result = CleanResult::default();
-    for target in targets {
-        merge_result(&mut result, remove_named_profiles(target, "debug"));
-        merge_result(&mut result, remove_named_profiles(target, "release"));
-        merge_result(&mut result, remove_incremental(target));
-    }
-
-    // 仍有目录残留时补上 cargo clean 的诊断；已被手动删除成功的不再报错。
-    for failure in cargo_failures {
-        let still_there = if failure.path.is_absolute() {
-            targets.iter().any(|target| {
-                target.is_dir()
-                    && (failure.path.starts_with(target) || target.starts_with(&failure.path))
-            })
-        } else {
-            // cargo stderr 里的路径可能是相对路径，无法精确对应，保留诊断即可
-            targets.iter().any(|target| target.is_dir())
-        };
-        if still_there
-            && !result
-                .failures
-                .iter()
-                .any(|existing| existing.path == failure.path)
-        {
-            result.failures.push(failure);
-        }
-    }
-    Ok(result)
 }
 
 /// 目录下名为 incremental 的子目录是否属于构建产物布局
@@ -265,29 +217,143 @@ fn read_dirs(path: &Path) -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// 删除目录并累计结果：删除失败不中断，记录可诊断的失败项
-/// 删除目录：优先快速整目录删除；失败时降级为尽力删除（跳过单个失败项并报告）。
-fn remove_if_dir(path: &Path, result: &mut CleanResult) {
+/// 单个删除块的目标体积：块越小进度越细，但拆块本身就是一次遍历，取 512 MB 折中
+const CLEAN_CHUNK_BYTES: u64 = 512 * 1024 * 1024;
+/// 并行删除线程数上限：删除本身受杀软逐文件扫描限制，多开线程能明显缩短总耗时，
+/// 但太多会在机械盘上互相拖慢，4 路是安全值。
+const CLEAN_WORKERS: usize = 4;
+
+/// 一个待删块：目录及其已知体积/文件数（体积由拆块时的一次遍历得到）
+struct CleanChunk {
+    path: PathBuf,
+    bytes: u64,
+    files: u64,
+}
+
+/// 删除目录并上报进度（`on_freed` 参数为本次新增的 (字节数, 文件数)）。
+///
+/// 做法：先把目录拆成 ~512 MB 的块（顺带得到每块的字节数与文件数），再用多个线程
+/// 整块 `remove_dir_all` 并行删除，每删完一块回报一次进度。
+///
+/// 为什么不再逐文件删：实测这台机器上逐文件删除受杀软拦截影响只有 20~90 文件/秒，
+/// 1.1 GB 的 target 要 88 秒；整块删除配合多线程能把它压到几秒到十几秒。
+/// 整块删除失败（文件被占用/只读）时，退回逐条尽力删除并记录失败原因。
+fn remove_if_dir_progress(path: &Path, on_freed: &mut dyn FnMut(u64, u64)) -> CleanResult {
     if !path.is_dir() {
+        return CleanResult::default();
+    }
+    let mut result = CleanResult::default();
+    let mut chunks = Vec::new();
+    build_chunks(path, &mut chunks, 0);
+    // 目录本身（空目录/只含少量文件）没有拆出块时直接整块删
+    if chunks.is_empty() {
+        let (freed, files, failures) = remove_tree_best_effort_progress(path, on_freed);
+        result.freed += freed;
+        result.files += files;
+        result.failures.extend(failures);
+        return result;
+    }
+    let (chunk_bytes, chunk_files, chunk_failures) = run_chunks_parallel(chunks, on_freed);
+    result.freed += chunk_bytes;
+    result.files += chunk_files;
+    result.failures.extend(chunk_failures);
+    // 子块清掉后，残余空目录与根下的零散文件再收一遍尾（目录已被整块删掉就跳过）
+    if path.is_dir() {
+        let (rest_bytes, rest_files, failures) = remove_tree_best_effort_progress(path, on_freed);
+        result.freed += rest_bytes;
+        result.files += rest_files;
+        result.failures.extend(failures);
+    }
+    result
+}
+
+/// 把目录拆成若干块：超过阈值且还有子目录就继续往下拆，否则整块作为一个待删项。
+fn build_chunks(dir: &Path, chunks: &mut Vec<CleanChunk>, depth: usize) {
+    let children = read_dirs(dir);
+    let mut latest = None;
+    let (bytes, files) = rutarget_core::fsutil::directory_stats_cancellable_with_progress(
+        dir,
+        &mut latest,
+        &rutarget_core::CancelToken::default(),
+        None,
+        None,
+    );
+    // 够小、没有子目录、或已经拆到 4 层：就此成块
+    if bytes <= CLEAN_CHUNK_BYTES || children.is_empty() || depth >= 4 {
+        chunks.push(CleanChunk {
+            path: dir.to_path_buf(),
+            bytes,
+            files,
+        });
         return;
     }
-    // Fast path.
-    let mut latest: Option<SystemTime> = None;
-    let planned_freed = directory_size_with_mtime(path, &mut latest);
-    if std::fs::remove_dir_all(path).is_ok() {
-        result.freed += planned_freed;
-        return;
+    for child in children {
+        build_chunks(&child, chunks, depth + 1);
     }
+}
 
-    // Best-effort fallback: remove what can be removed, report what cannot.
-    let (freed, failures) = remove_tree_best_effort(path);
-    result.freed += freed;
-    result.failures.extend(failures);
+/// 多线程整块删除；进度在主线程回调（每完成一块回报一次），返回累计 (字节, 文件, 失败)。
+fn run_chunks_parallel(
+    chunks: Vec<CleanChunk>,
+    on_freed: &mut dyn FnMut(u64, u64),
+) -> (u64, u64, Vec<CleanFailure>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, mpsc};
 
-    // If directory disappeared after best-effort cleanup, ensure accounting is not under-reported.
-    if !path.exists() && freed < planned_freed && result.failures.is_empty() {
-        result.freed = result.freed.saturating_add(planned_freed - freed);
-    }
+    let workers = CLEAN_WORKERS.min(chunks.len()).max(1);
+    let (tx, rx) = mpsc::channel::<(u64, u64)>();
+    let queue = std::sync::Arc::new(chunks);
+    let next = AtomicUsize::new(0);
+    let failures: Mutex<Vec<CleanFailure>> = Mutex::new(Vec::new());
+    let mut total_bytes = 0u64;
+    let mut total_files = 0u64;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let queue = std::sync::Arc::clone(&queue);
+            let next = &next;
+            let tx = tx.clone();
+            let failures = &failures;
+            scope.spawn(move || {
+                loop {
+                    let ix = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(chunk) = queue.get(ix) else {
+                        break;
+                    };
+                    match std::fs::remove_dir_all(&chunk.path) {
+                        Ok(()) => {
+                            let _ = tx.send((chunk.bytes, chunk.files));
+                        }
+                        Err(_) => {
+                            // 整块删失败：退回逐条删除，保住能删的部分并记录失败
+                            let mut sink = |_: u64, _: u64| {};
+                            let (freed, files, fails) =
+                                remove_tree_best_effort_progress(&chunk.path, &mut sink);
+                            if freed > 0 || files > 0 {
+                                let _ = tx.send((freed, files));
+                            }
+                            if let Ok(mut g) = failures.lock() {
+                                g.extend(fails);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        drop(tx);
+        // 收进度：主线程读取，保证回调不被多线程同时调用
+        while let Ok((bytes, files)) = rx.recv() {
+            total_bytes += bytes;
+            total_files += files;
+            on_freed(bytes, files);
+        }
+    });
+
+    (
+        total_bytes,
+        total_files,
+        failures.into_inner().unwrap_or_default(),
+    )
 }
 
 fn remove_file_best_effort(path: &Path) -> std::io::Result<()> {
@@ -309,8 +375,16 @@ fn remove_file_best_effort(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn remove_tree_best_effort(path: &Path) -> (u64, Vec<CleanFailure>) {
+/// 逐条删除目录树，每删掉一个文件就通过 `on_freed` 上报新增字节数。
+///
+/// 不用 `remove_dir_all` 的快速路径，是因为那条路一次删完、拿不到中间进度；
+/// 这里多花一点 metadata 开销，换来界面可以显示「已释放 / 总量」的实时进度。
+fn remove_tree_best_effort_progress(
+    path: &Path,
+    on_freed: &mut dyn FnMut(u64, u64),
+) -> (u64, u64, Vec<CleanFailure>) {
     let mut freed = 0u64;
+    let mut files = 0u64;
     let mut failures = Vec::new();
 
     let entries = match std::fs::read_dir(path) {
@@ -321,7 +395,7 @@ fn remove_tree_best_effort(path: &Path) -> (u64, Vec<CleanFailure>) {
                 kind: diagnose::classify_failure(&err.to_string()),
                 message: err.to_string(),
             });
-            return (0, failures);
+            return (0, 0, failures);
         }
     };
 
@@ -344,8 +418,10 @@ fn remove_tree_best_effort(path: &Path) -> (u64, Vec<CleanFailure>) {
         }
 
         if file_type.is_dir() {
-            let (child_freed, mut child_failures) = remove_tree_best_effort(&child);
+            let (child_freed, child_files, mut child_failures) =
+                remove_tree_best_effort_progress(&child, on_freed);
             freed += child_freed;
+            files += child_files;
             failures.append(&mut child_failures);
             if child.exists() {
                 let _ = std::fs::remove_dir(&child);
@@ -355,7 +431,11 @@ fn remove_tree_best_effort(path: &Path) -> (u64, Vec<CleanFailure>) {
 
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
         match remove_file_best_effort(&child) {
-            Ok(()) => freed += size,
+            Ok(()) => {
+                freed += size;
+                files += 1;
+                on_freed(size, 1);
+            }
             Err(err) => failures.push(CleanFailure {
                 path: child,
                 kind: diagnose::classify_failure(&err.to_string()),
@@ -369,7 +449,7 @@ fn remove_tree_best_effort(path: &Path) -> (u64, Vec<CleanFailure>) {
         let _ = std::fs::remove_dir(path);
     }
 
-    (freed, failures)
+    (freed, files, failures)
 }
 
 #[cfg(test)]
@@ -405,6 +485,32 @@ mod tests {
         assert!(root.join("target/debug/deps").exists());
         assert!(root.join("target/release/deps").exists());
         assert!(root.join("target/package/crate-1.0/incremental").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 进度回调必须被调用，且累加值等于最终 freed（进度条靠这个值填百分比）
+    #[test]
+    fn clean_all_reports_progress_equal_to_freed() {
+        let root = std::env::temp_dir().join(format!("rutarget-clean-prog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        make_target(&root);
+
+        let mut ticks = 0usize;
+        let mut reported = 0u64;
+        let mut files = 0u64;
+        let outcome = clean_detailed_with_progress(&root, CleanLevel::All, &mut |delta, n| {
+            ticks += 1;
+            reported += delta;
+            files += n;
+        })
+        .unwrap();
+
+        assert!(ticks > 0, "清理过程应上报进度");
+        assert_eq!(reported, outcome.freed, "累计进度应与释放量一致");
+        assert_eq!(files, outcome.files, "累计文件数应与统计结果一致");
+        assert!(outcome.files > 0, "全部产物级别应统计删除的文件数");
+        assert!(!root.join("target/debug").exists());
+        assert!(!root.join("target/release").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

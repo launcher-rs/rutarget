@@ -33,6 +33,9 @@ pub struct TargetCacheEntry {
     pub fingerprint: i64,
     /// 上次统计的 target 总大小（字节）
     pub size: u64,
+    /// 上次统计的 target 内文件数量。旧缓存没有该字段，视为未知（0）。
+    #[serde(default)]
+    pub files: u64,
     /// 上次统计的最后构建时间（Unix 秒）
     pub last_build: Option<i64>,
     /// 上次统计的空间分解（JSON 往返后保留完整明细）

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use rutarget_core::CancelToken;
-use rutarget_core::fsutil::directory_size_with_mtime_cancellable_with_progress;
+use rutarget_core::fsutil::directory_stats_cancellable_with_progress;
 use rutarget_core::scan_state::TargetCacheEntry;
 use rutarget_core::targetdir;
 use rutarget_core::{
@@ -24,6 +24,8 @@ pub struct TargetScan {
     pub breakdown: TargetBreakdown,
     /// target 内最新修改时间（视为最后构建时间）
     pub last_build: Option<SystemTime>,
+    /// target 内的文件数量
+    pub file_count: u64,
 }
 
 /// 把一次完整扫描结果转成可持久化的缓存条目。
@@ -31,6 +33,7 @@ pub fn cache_entry_from(info: &ProjectInfo, fingerprint: i64) -> TargetCacheEntr
     TargetCacheEntry {
         fingerprint,
         size: info.target_size,
+        files: info.file_count,
         last_build: info.last_build.map(|t| {
             t.duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -54,6 +57,7 @@ pub fn project_info_from_cache(
         target_dir: target_dirs.first().cloned(),
         target_dirs,
         target_size: entry.size,
+        file_count: entry.files,
         breakdown: entry.breakdown.clone(),
         // 旧缓存没有分目录明细时为空，详情面板会退化为只显示合并分解；
         // 下次深度统计后会自动补全。
@@ -101,6 +105,7 @@ impl TargetAnalyzer {
                 target_dir: None,
                 target_dirs: Vec::new(),
                 target_size: 0,
+                file_count: 0,
                 breakdown: None,
                 target_breakdowns: Vec::new(),
                 last_build: None,
@@ -110,9 +115,11 @@ impl TargetAnalyzer {
         let mut breakdown = TargetBreakdown::default();
         let mut target_breakdowns: Vec<TargetDirBreakdown> = Vec::new();
         let mut last_build: Option<SystemTime> = None;
+        let mut file_count = 0u64;
         for dir in &target_dirs {
             let scan = analyze_target_cancellable_with_progress(dir, cancel, live)?;
             last_build = last_build.max(scan.last_build);
+            file_count += scan.file_count;
             target_breakdowns.push(TargetDirBreakdown {
                 path: dir.clone(),
                 breakdown: scan.breakdown.clone(),
@@ -142,6 +149,7 @@ impl TargetAnalyzer {
             target_dir: target_dirs.first().cloned(),
             target_dirs,
             target_size: breakdown.total,
+            file_count,
             breakdown: Some(breakdown),
             target_breakdowns,
             last_build,
@@ -221,12 +229,14 @@ pub fn analyze_target_cancellable_with_progress(
     }
     let mut latest: Option<SystemTime> = None;
     let mut breakdown = TargetBreakdown::default();
+    // 文件数在遍历时顺带累计，不需要额外扫一遍
+    let files = AtomicU64::new(0);
     for entry in &entries {
         if cancel.is_cancelled() {
             break;
         }
         latest = latest.max(entry.modified);
-        let scan = scan_target_entry(entry, cancel, live);
+        let scan = scan_target_entry(entry, cancel, live, Some(&files));
         match scan {
             EntryScan::Other {
                 size,
@@ -266,6 +276,7 @@ pub fn analyze_target_cancellable_with_progress(
     Ok(TargetScan {
         breakdown,
         last_build: latest,
+        file_count: files.load(Ordering::Relaxed),
     })
 }
 
@@ -274,6 +285,7 @@ fn scan_target_entry(
     entry: &EntryMeta,
     cancel: &CancelToken,
     live: Option<&AtomicU64>,
+    files: Option<&AtomicU64>,
 ) -> EntryScan {
     if cancel.is_cancelled() {
         return EntryScan::Other {
@@ -286,17 +298,21 @@ fn scan_target_entry(
         if let Some(live) = live {
             live.fetch_add(entry.len, Ordering::Relaxed);
         }
+        if let Some(files) = files {
+            files.fetch_add(1, Ordering::Relaxed);
+        }
         return EntryScan::Other {
             size: entry.len,
             latest: entry.modified,
         };
     }
     if is_profile_dir(&entry.name, &entry.path) {
-        let (profile, latest) = analyze_profile(&entry.name, &entry.path, cancel, live);
+        let (profile, latest) = analyze_profile(&entry.name, &entry.path, cancel, live, files);
         return EntryScan::Profile { profile, latest };
     }
     if is_triple_dir(&entry.name, &entry.path) {
-        let (profiles, other, latest) = analyze_triple_dir(&entry.name, &entry.path, cancel, live);
+        let (profiles, other, latest) =
+            analyze_triple_dir(&entry.name, &entry.path, cancel, live, files);
         return EntryScan::Triple {
             profiles,
             other,
@@ -305,8 +321,8 @@ fn scan_target_entry(
     }
     // package、tmp 等整体计入 other
     let mut latest = None;
-    let size =
-        directory_size_with_mtime_cancellable_with_progress(&entry.path, &mut latest, cancel, live);
+    let (size, _) =
+        directory_stats_cancellable_with_progress(&entry.path, &mut latest, cancel, live, files);
     EntryScan::Other { size, latest }
 }
 
@@ -329,6 +345,7 @@ fn analyze_triple_dir(
     path: &Path,
     cancel: &CancelToken,
     live: Option<&AtomicU64>,
+    files: Option<&AtomicU64>,
 ) -> (Vec<ProfileBreakdown>, u64, Option<SystemTime>) {
     let mut profiles = Vec::new();
     let mut other = 0;
@@ -349,17 +366,23 @@ fn analyze_triple_dir(
         let sub_path = entry.path();
         let sub_name = entry.file_name().to_string_lossy().into_owned();
         if file_type.is_dir() && is_profile_dir(&sub_name, &sub_path) {
-            let (profile, sub_latest) =
-                analyze_profile(&format!("{name}/{sub_name}"), &sub_path, cancel, live);
+            let (profile, sub_latest) = analyze_profile(
+                &format!("{name}/{sub_name}"),
+                &sub_path,
+                cancel,
+                live,
+                files,
+            );
             profiles.push(profile);
             latest = latest.max(sub_latest);
         } else {
             let mut sub_latest = None;
-            let size = directory_size_with_mtime_cancellable_with_progress(
+            let (size, _) = directory_stats_cancellable_with_progress(
                 &sub_path,
                 &mut sub_latest,
                 cancel,
                 live,
+                files,
             );
             other += size;
             latest = latest.max(sub_latest);
@@ -374,6 +397,7 @@ fn analyze_profile(
     path: &Path,
     cancel: &CancelToken,
     live: Option<&AtomicU64>,
+    files: Option<&AtomicU64>,
 ) -> (ProfileBreakdown, Option<SystemTime>) {
     let mut profile = ProfileBreakdown {
         name: name.to_string(),
@@ -396,18 +420,23 @@ fn analyze_profile(
         let sub_path = entry.path();
         let sub_name = entry.file_name().to_string_lossy().into_owned();
         let size = if file_type.is_dir() {
-            directory_size_with_mtime_cancellable_with_progress(
+            let (size, _) = directory_stats_cancellable_with_progress(
                 &sub_path,
                 &mut latest,
                 cancel,
                 live,
-            )
+                files,
+            );
+            size
         } else {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if let Some(live) = live {
                 live.fetch_add(meta.len(), Ordering::Relaxed);
+            }
+            if let Some(files) = files {
+                files.fetch_add(1, Ordering::Relaxed);
             }
             if let Ok(modified) = meta.modified()
                 && latest.is_none_or(|t| modified > t)
@@ -523,6 +552,9 @@ mod tests {
                 .any(|p| p.name == "target-shim/debug")
         );
         assert_eq!(info.breakdown.as_ref().unwrap().debug_size(), 350);
+        // 三个文件：target/debug/deps/file.bin、target-shim/debug/deps/file.bin、
+        // target-shim/CACHEDIR.TAG
+        assert_eq!(info.file_count, 3);
 
         let _ = fs::remove_dir_all(&tmp);
     }

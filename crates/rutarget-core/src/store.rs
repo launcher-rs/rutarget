@@ -368,6 +368,7 @@ mod tests {
             target_dir: None,
             target_dirs: Vec::new(),
             target_size: 1024,
+            file_count: 0,
             target_breakdowns: Vec::new(),
             breakdown: Some(TargetBreakdown {
                 total: 1024,
