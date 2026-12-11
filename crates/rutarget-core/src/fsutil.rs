@@ -60,6 +60,16 @@ pub fn directory_size_with_mtime_cancellable(
     latest: &mut Option<SystemTime>,
     cancel: &CancelToken,
 ) -> u64 {
+    directory_size_with_mtime_cancellable_with_progress(path, latest, cancel, None)
+}
+
+/// 可取消版本，并可选把已遍历文件的字节数累加到 `live`（UI 实时进度用）。
+pub fn directory_size_with_mtime_cancellable_with_progress(
+    path: &Path,
+    latest: &mut Option<SystemTime>,
+    cancel: &CancelToken,
+    live: Option<&AtomicU64>,
+) -> u64 {
     if cancel.is_cancelled() {
         return 0;
     }
@@ -82,6 +92,7 @@ pub fn directory_size_with_mtime_cancellable(
     let latest_ref = Arc::clone(&latest_secs);
     let cancelled_ref = Arc::clone(&cancelled);
     let cancel_ref = cancel.clone();
+    let live_ref = live;
 
     walker.run(|| {
         let total = Arc::clone(&total_ref);
@@ -110,7 +121,12 @@ pub fn directory_size_with_mtime_cancellable(
             };
 
             if file_type.is_file() {
-                total.fetch_add(meta.len(), Ordering::Relaxed);
+                let len = meta.len();
+                total.fetch_add(len, Ordering::Relaxed);
+                // 实时进度：只累加，不影响最终统计结果
+                if let Some(live) = live_ref {
+                    live.fetch_add(len, Ordering::Relaxed);
+                }
             }
 
             if let Ok(modified) = meta.modified()

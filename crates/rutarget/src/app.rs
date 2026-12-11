@@ -582,6 +582,8 @@ struct ProjectRow {
     selected: bool,
     /// 该行数据的新鲜度：本次统计 / 未变化复用 / 正在刷新 / 未构建
     source: DataState,
+    /// 当前正在深度统计时，已遍历的字节数（实时大小；其他行为 None）
+    live_size: Option<u64>,
 }
 
 /// 行数据状态（在列表「状态」列展示）。
@@ -886,6 +888,7 @@ impl RutargetApp {
                 selected: false,
                 // 启动时显示的是上次扫描结果，扫描完成后会被刷新
                 source: DataState::Refreshing,
+                live_size: None,
             })
             .collect();
         let has_cached = !rows.is_empty();
@@ -931,12 +934,11 @@ impl RutargetApp {
             app.sort_rows();
             app.refresh_history(cx);
         }
-        // 有历史结果时启动只做「快速预览」：先显示上次结果并检查 target 是否变化，
-        // 不自动重扫过期的大 target，避免一打开就卡在 100 GB+ 项目上。
+        // 恢复上次扫描根目录并自动扫描；有缓存时先显示上次结果
         if !app.roots.is_empty() {
-            app.start_scan_mode(cx, !has_cached);
+            app.start_scan(cx);
             if has_cached {
-                app.status = "正在检查 target 变化（先显示上次扫描结果）…".into();
+                app.status = "正在扫描（先显示上次扫描结果）…".into();
                 cx.notify();
             }
         }
@@ -1261,6 +1263,7 @@ impl RutargetApp {
                 },
                 selected: false,
                 source: DataState::Pending,
+                live_size: None,
             });
             changed = true;
         }
@@ -1272,17 +1275,8 @@ impl RutargetApp {
         }
     }
 
-    /// 启动扫描（深度统计缓存未命中的项目）
+    /// 启动扫描：发现项目并统计缓存未命中的 target 体积
     fn start_scan(&mut self, cx: &mut Context<Self>) {
-        self.start_scan_mode(cx, true);
-    }
-
-    /// 启动扫描。
-    ///
-    /// `deep = false` 时只做阶段 1（发现项目 + 复用缓存），过期项目保持上次值并
-    /// 标记「未刷新」，等用户主动点「扫描」再深度统计。启动时用这个模式，
-    /// 避免每次打开都重扫所有近期构建过的大 target。
-    fn start_scan_mode(&mut self, cx: &mut Context<Self>, deep: bool) {
         if self.scanning {
             // 扫描中新增根目录：记下，等本轮结束后补扫
             self.scan_pending = true;
@@ -1332,9 +1326,15 @@ impl RutargetApp {
         // 共享进度：后台写入，UI 通过定时 tick 重绘读取
         let progress = make_progress();
         self.scan_progress = Some(progress.clone());
+        let live_bytes = progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_bytes
+            .clone();
         {
             let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
             p.current = None;
+            p.current_key = None;
         }
         // 定时刷新：让详情面板的耗时/进度实时跳动（不阻塞扫描后台任务）。
         // 先 drop 上一轮 tick，避免多轮扫描叠加多个定时器。
@@ -1348,7 +1348,10 @@ impl RutargetApp {
                     .update(cx, |this, cx| {
                         if this.scanning {
                             this.drain_discovered_sink();
-                            if let Some(progress) = &this.scan_progress
+                            // 克隆句柄后再读：这样可以在持锁期间安全地更新 rows，
+                            // 不会与 this.scan_progress 的借用冲突。
+                            let progress = this.scan_progress.clone();
+                            if let Some(progress) = &progress
                                 && let Ok(g) = progress.lock()
                             {
                                 match g.phase {
@@ -1361,16 +1364,30 @@ impl RutargetApp {
                                         let total = g.pending;
                                         let done = g.done.min(total);
                                         let name = g.current.as_deref().unwrap_or("");
+                                        let live =
+                                            g.live_bytes.load(std::sync::atomic::Ordering::Relaxed);
                                         if name.is_empty() {
                                             this.status =
                                                 format!("正在统计 target 大小… {}/{}", done, total)
                                                     .into();
                                         } else {
                                             this.status = format!(
-                                                "正在统计 target 大小… {}/{} ({})",
-                                                done, total, name
+                                                "正在统计 target 大小… {}/{} ({name} · 已扫描 {})",
+                                                done,
+                                                total,
+                                                format_size(live)
                                             )
                                             .into();
+                                        }
+                                        // 把实时大小写到当前项目行，数字持续增长即可
+                                        // 让用户确认没有卡住；扫描完成后由准确结果覆盖。
+                                        if let Some(key) = &g.current_key
+                                            && let Some(row) = this
+                                                .rows
+                                                .iter_mut()
+                                                .find(|r| project_key(&r.info.path) == *key)
+                                        {
+                                            row.live_size = Some(live);
                                         }
                                     }
                                     _ => {}
@@ -1451,12 +1468,8 @@ impl RutargetApp {
                 .collect();
             // 小项目优先：先完成的可立即标记「最新」，大 target 放最后。
             // 未知大小（新项目）按 0 处理，优先统计。
-            missed_dirs.sort_by_key(|dir| {
-                previous_sizes
-                    .get(&project_key(dir))
-                    .copied()
-                    .unwrap_or(0)
-            });
+            missed_dirs
+                .sort_by_key(|dir| previous_sizes.get(&project_key(dir)).copied().unwrap_or(0));
             let missed_n = missed_dirs.len();
             {
                 let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -1519,6 +1532,7 @@ impl RutargetApp {
                         info,
                         selected: false,
                         source,
+                        live_size: None,
                     });
                 }
                 this.rows = rows;
@@ -1537,37 +1551,11 @@ impl RutargetApp {
             })
             .ok();
 
-            // 预览模式：过期项目保持「未刷新」，不自动进入耗时的阶段 2。
-            // 用户点「扫描」（或首次没有历史数据）时才会深度统计。
-            if !deep && missed_n > 0 {
-                this.update(cx, |this, cx| {
-                    if generation != this.scan_generation {
-                        return;
-                    }
-                    this.scanning = false;
-                    this.scan_pending = false;
-                    if let Some(progress) = &this.scan_progress
-                        && let Ok(mut p) = progress.lock()
-                    {
-                        p.phase = ScanPhase::Idle;
-                        p.current = None;
-                    }
-                    this.status = format!(
-                        "已显示上次结果：{missed_n} 个项目 target 有变化（未刷新），点击「扫描」更新"
-                    )
-                    .into();
-                    cx.notify();
-                })
-                .ok();
-                return;
-            }
-
             // ===== 阶段 2：只对缓存未命中的项目做深度统计，逐批上报进度 =====
-            // 按大小升序（上面已排序），小项目先完成；每批 2 个并发，
-            // 在 6~12 核机器上能明显缩短总耗时，同时避免一次压满磁盘。
-            // 单个项目内部已有 4 个遍历线程，批大小保持 2 而不更高，
-            // 防止多项目 × 多线程把 HDD/Defender 拖成负优化。
-            let batch_size = 2usize;
+            // 按大小升序（上面已排序），小项目先完成。
+            // 批大小保持 1：当前项目的大小要实时增长，两个项目并行会让
+            // 「已扫描字节」无法准确归属到某一行，也会让进度数字等待整批。
+            let batch_size = 1usize;
             let mut updated_cache = cache;
             let mut done_count = 0usize;
             let mut batches_since_save = 0usize;
@@ -1595,17 +1583,25 @@ impl RutargetApp {
                         .map(|n| n.to_string_lossy().into_owned())
                         .collect();
                     p.current = (!names.is_empty()).then(|| names.join("、"));
+                    p.current_key = chunk.first().map(|d| project_key(d));
                 }
+                // 当前项目的实时大小从 0 开始累计（只影响展示，不影响最终统计）
+                live_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
                 let batch_cancel = cancel.clone();
                 let cleaning_for_batch = cleaning_keys.clone();
+                let scan_live = live_bytes.clone();
                 let results = cx
                     .background_spawn(async move {
-                        Scanner::new().analyze_batch_with_skip(&chunk, &batch_cancel, &|p| {
-                            cleaning_for_batch
-                                .lock()
-                                .ok()
-                                .is_some_and(|g| g.contains(&project_key(p)))
-                        })
+                        Scanner::new().with_live(scan_live).analyze_batch_with_skip(
+                            &chunk,
+                            &batch_cancel,
+                            &|p| {
+                                cleaning_for_batch
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|g| g.contains(&project_key(p)))
+                            },
+                        )
                     })
                     .await;
 
@@ -1634,6 +1630,7 @@ impl RutargetApp {
                         {
                             row.info = info;
                             row.source = DataState::Scanned;
+                            row.live_size = None;
                         }
                     }
                     let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -1665,11 +1662,13 @@ impl RutargetApp {
                             && let Ok(mut g) = p.lock()
                         {
                             g.current = None;
+                            g.current_key = None;
                         }
                     })
                     .ok();
                 } else if let Ok(mut p) = progress.lock() {
                     p.current = None;
+                    p.current_key = None;
                 }
             }
 
@@ -1779,6 +1778,11 @@ impl RutargetApp {
             let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
             p.phase = ScanPhase::Cancelled;
             p.current = None;
+            p.current_key = None;
+        }
+        // 停止后不保留“扫描中”的实时大小，恢复显示上次的完整值
+        for row in &mut self.rows {
+            row.live_size = None;
         }
         self.status = "已停止扫描".into();
         cx.notify();
@@ -2720,7 +2724,10 @@ impl RutargetApp {
                                 let path = row.info.path.clone();
                                 let target_dirs = row.info.target_dirs.clone();
                                 let source = row.source;
-                                let size_text = format_size(row.info.target_size);
+                                // 扫描中的行显示实时已遍历大小，数字持续增长
+                                let live_size = row.live_size.filter(|_| this.scanning);
+                                let size_text =
+                                    format_size(live_size.unwrap_or(row.info.target_size));
                                 let last_text = row
                                     .info
                                     .last_build
@@ -2785,8 +2792,19 @@ impl RutargetApp {
                                         )
                                     })
                                     .child({
-                                        let label = source.label(this.scanning);
-                                        let hint = SharedString::from(source.hint(this.scanning));
+                                        let live = row.live_size.is_some() && this.scanning;
+                                        let label = if live {
+                                            "统计中"
+                                        } else {
+                                            source.label(this.scanning)
+                                        };
+                                        let hint = if live {
+                                            SharedString::from(
+                                                "正在遍历 target 目录，右侧大小实时增长",
+                                            )
+                                        } else {
+                                            SharedString::from(source.hint(this.scanning))
+                                        };
                                         let mut cell = div()
                                             .id(("state", ix))
                                             .w(px(72.))

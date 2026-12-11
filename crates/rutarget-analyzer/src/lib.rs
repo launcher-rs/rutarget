@@ -4,10 +4,11 @@
 //! `<triple>/debug` 等），并把每个目录分解为 incremental / deps / build / 其余。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use rutarget_core::CancelToken;
-use rutarget_core::fsutil::directory_size_with_mtime_cancellable;
+use rutarget_core::fsutil::directory_size_with_mtime_cancellable_with_progress;
 use rutarget_core::scan_state::TargetCacheEntry;
 use rutarget_core::targetdir;
 use rutarget_core::{
@@ -73,6 +74,16 @@ impl Analyzer for TargetAnalyzer {
 impl TargetAnalyzer {
     /// 可取消的项目扫描：分析每个子目录时检查令牌，取消则尽早返回
     pub fn scan_with_cancel(&self, path: &Path, cancel: &CancelToken) -> Result<ProjectInfo> {
+        self.scan_with_cancel_and_progress(path, cancel, None)
+    }
+
+    /// 可取消的项目扫描，并把已遍历字节数累加到 `live` 供 UI 实时显示。
+    pub fn scan_with_cancel_and_progress(
+        &self,
+        path: &Path,
+        cancel: &CancelToken,
+        live: Option<&AtomicU64>,
+    ) -> Result<ProjectInfo> {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -100,7 +111,7 @@ impl TargetAnalyzer {
         let mut target_breakdowns: Vec<TargetDirBreakdown> = Vec::new();
         let mut last_build: Option<SystemTime> = None;
         for dir in &target_dirs {
-            let scan = analyze_target_cancellable(dir, cancel)?;
+            let scan = analyze_target_cancellable_with_progress(dir, cancel, live)?;
             last_build = last_build.max(scan.last_build);
             target_breakdowns.push(TargetDirBreakdown {
                 path: dir.clone(),
@@ -177,6 +188,15 @@ pub fn analyze_target(target_dir: &Path) -> Result<TargetScan> {
 
 /// 可取消版本：分析 target 根下的条目时检查令牌
 pub fn analyze_target_cancellable(target_dir: &Path, cancel: &CancelToken) -> Result<TargetScan> {
+    analyze_target_cancellable_with_progress(target_dir, cancel, None)
+}
+
+/// 可取消版本，并把已遍历字节数累加到 `live`（UI 实时进度用）。
+pub fn analyze_target_cancellable_with_progress(
+    target_dir: &Path,
+    cancel: &CancelToken,
+    live: Option<&AtomicU64>,
+) -> Result<TargetScan> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(target_dir)?.flatten() {
         if cancel.is_cancelled() {
@@ -206,7 +226,7 @@ pub fn analyze_target_cancellable(target_dir: &Path, cancel: &CancelToken) -> Re
             break;
         }
         latest = latest.max(entry.modified);
-        let scan = scan_target_entry(entry, cancel);
+        let scan = scan_target_entry(entry, cancel, live);
         match scan {
             EntryScan::Other {
                 size,
@@ -250,7 +270,11 @@ pub fn analyze_target_cancellable(target_dir: &Path, cancel: &CancelToken) -> Re
 }
 
 /// 扫描 target 根下的单个条目（并行执行的单元）
-fn scan_target_entry(entry: &EntryMeta, cancel: &CancelToken) -> EntryScan {
+fn scan_target_entry(
+    entry: &EntryMeta,
+    cancel: &CancelToken,
+    live: Option<&AtomicU64>,
+) -> EntryScan {
     if cancel.is_cancelled() {
         return EntryScan::Other {
             size: 0,
@@ -259,17 +283,20 @@ fn scan_target_entry(entry: &EntryMeta, cancel: &CancelToken) -> EntryScan {
     }
     if !entry.is_dir {
         // target 根下的杂项文件（.rustc_info.json、CACHEDIR.TAG 等）
+        if let Some(live) = live {
+            live.fetch_add(entry.len, Ordering::Relaxed);
+        }
         return EntryScan::Other {
             size: entry.len,
             latest: entry.modified,
         };
     }
     if is_profile_dir(&entry.name, &entry.path) {
-        let (profile, latest) = analyze_profile(&entry.name, &entry.path, cancel);
+        let (profile, latest) = analyze_profile(&entry.name, &entry.path, cancel, live);
         return EntryScan::Profile { profile, latest };
     }
     if is_triple_dir(&entry.name, &entry.path) {
-        let (profiles, other, latest) = analyze_triple_dir(&entry.name, &entry.path, cancel);
+        let (profiles, other, latest) = analyze_triple_dir(&entry.name, &entry.path, cancel, live);
         return EntryScan::Triple {
             profiles,
             other,
@@ -278,7 +305,8 @@ fn scan_target_entry(entry: &EntryMeta, cancel: &CancelToken) -> EntryScan {
     }
     // package、tmp 等整体计入 other
     let mut latest = None;
-    let size = directory_size_with_mtime_cancellable(&entry.path, &mut latest, cancel);
+    let size =
+        directory_size_with_mtime_cancellable_with_progress(&entry.path, &mut latest, cancel, live);
     EntryScan::Other { size, latest }
 }
 
@@ -300,6 +328,7 @@ fn analyze_triple_dir(
     name: &str,
     path: &Path,
     cancel: &CancelToken,
+    live: Option<&AtomicU64>,
 ) -> (Vec<ProfileBreakdown>, u64, Option<SystemTime>) {
     let mut profiles = Vec::new();
     let mut other = 0;
@@ -321,12 +350,17 @@ fn analyze_triple_dir(
         let sub_name = entry.file_name().to_string_lossy().into_owned();
         if file_type.is_dir() && is_profile_dir(&sub_name, &sub_path) {
             let (profile, sub_latest) =
-                analyze_profile(&format!("{name}/{sub_name}"), &sub_path, cancel);
+                analyze_profile(&format!("{name}/{sub_name}"), &sub_path, cancel, live);
             profiles.push(profile);
             latest = latest.max(sub_latest);
         } else {
             let mut sub_latest = None;
-            let size = directory_size_with_mtime_cancellable(&sub_path, &mut sub_latest, cancel);
+            let size = directory_size_with_mtime_cancellable_with_progress(
+                &sub_path,
+                &mut sub_latest,
+                cancel,
+                live,
+            );
             other += size;
             latest = latest.max(sub_latest);
         }
@@ -339,6 +373,7 @@ fn analyze_profile(
     name: &str,
     path: &Path,
     cancel: &CancelToken,
+    live: Option<&AtomicU64>,
 ) -> (ProfileBreakdown, Option<SystemTime>) {
     let mut profile = ProfileBreakdown {
         name: name.to_string(),
@@ -361,11 +396,19 @@ fn analyze_profile(
         let sub_path = entry.path();
         let sub_name = entry.file_name().to_string_lossy().into_owned();
         let size = if file_type.is_dir() {
-            directory_size_with_mtime_cancellable(&sub_path, &mut latest, cancel)
+            directory_size_with_mtime_cancellable_with_progress(
+                &sub_path,
+                &mut latest,
+                cancel,
+                live,
+            )
         } else {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            if let Some(live) = live {
+                live.fetch_add(meta.len(), Ordering::Relaxed);
+            }
             if let Ok(modified) = meta.modified()
                 && latest.is_none_or(|t| modified > t)
             {

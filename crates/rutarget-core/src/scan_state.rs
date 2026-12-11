@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,11 @@ pub struct ScanProgress {
     pub current_dir: Option<String>,
     /// 当前正在深度统计的项目名
     pub current: Option<String>,
+    /// 当前正在深度统计的项目 key（用于把实时大小定位到列表行）
+    pub current_key: Option<String>,
+    /// 当前项目已遍历的字节数（后台遍历线程累加，UI 定时读取）。
+    /// 用原子计数避免每个文件都去抢进度锁。
+    pub live_bytes: std::sync::Arc<AtomicU64>,
     /// 扫描开始时刻（UI 计算已耗时）
     pub started: Option<Instant>,
 }
@@ -81,6 +87,8 @@ impl Default for ScanProgress {
             visited: 0,
             current_dir: None,
             current: None,
+            current_key: None,
+            live_bytes: std::sync::Arc::new(AtomicU64::new(0)),
             started: None,
         }
     }

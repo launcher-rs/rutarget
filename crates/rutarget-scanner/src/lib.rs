@@ -5,6 +5,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use rutarget_analyzer::{TargetAnalyzer, cache_entry_from, project_info_from_cache};
 use rutarget_core::fsutil::project_key;
@@ -51,6 +53,8 @@ pub struct PreparedProject {
 pub struct Scanner {
     /// 目录递归深度上限（根目录为 0）
     pub max_depth: usize,
+    /// 深度统计时累加已遍历字节数（UI 实时大小）
+    live_bytes: Option<Arc<AtomicU64>>,
     analyzer: TargetAnalyzer,
 }
 
@@ -66,8 +70,15 @@ impl Scanner {
     pub fn new() -> Self {
         Self {
             max_depth: 3,
+            live_bytes: None,
             analyzer: TargetAnalyzer,
         }
+    }
+
+    /// 深度统计时把已遍历字节数累加到 `live`，供 UI 实时显示当前项目大小。
+    pub fn with_live(mut self, live: Arc<AtomicU64>) -> Self {
+        self.live_bytes = Some(live);
+        self
     }
 
     /// 扫描一个根目录下所有 Rust 项目（按 target 大小降序）
@@ -239,7 +250,7 @@ impl Scanner {
         let key = project_key(dir);
         let info = self
             .analyzer
-            .scan_with_cancel(dir, cancel)
+            .scan_with_cancel_and_progress(dir, cancel, self.live_bytes.as_deref())
             .unwrap_or_else(|_| ProjectInfo {
                 name: dir
                     .file_name()
