@@ -1,8 +1,9 @@
-# 发布工作流（只编译 Windows，同时产出 GUI 与 CLI）：
+# 发布工作流（只编译 Windows）：
+#   GUI 与 CLI 各自打成独立 zip：应用内升级只拉 GUI 包，不会连 CLI 一起下载。
 #   推 `v*` 标签 → 正式版本归档：release 名与 git tag 都是该版本号，不碰 latest。
 #   手动 workflow_dispatch → 滚动 `latest`：删旧建新。
 # 发布说明取自 CHANGELOG.md 中当前版本对应的段落，避免 release notes 与变更记录脱节。
-# 资产名与应用内升级组件（rgpui-extra 0.2）的推导规则一致：rutarget-windows-x86_64.zip
+# GUI 资产名与应用内升级组件（rgpui-extra 0.2）的推导规则一致：rutarget-windows-x86_64.zip
 name: release
 
 on:
@@ -78,8 +79,9 @@ jobs:
             else
               printf '变更记录见仓库 CHANGELOG.md。\n'
             fi
-            printf '\nWindows 安装包：rutarget-windows-x86_64.zip，解压即用（含图形界面 rutarget.exe 与命令行 rutarget-cli.exe）。\n'
-            printf '\n应用内「检查更新」会从本 Release 下载对应资产。\n'
+            printf '\nWindows 安装包（解压即用，按需下载）：\n'
+            printf '  - rutarget-windows-x86_64.zip：图形界面 rutarget.exe（应用内「检查更新」只下载此包）。\n'
+            printf '  - rutarget-cli-windows-x86_64.zip：命令行 rutarget-cli.exe（需要命令行时才下载）。\n'
           } > release-notes.md
           echo '--- 生成发布说明 ---'
           cat release-notes.md
@@ -120,13 +122,18 @@ jobs:
         shell: pwsh
         run: cargo build -p rutarget -p rutarget-cli --release
 
-      - name: 打包
+      - name: 打包（GUI 与 CLI 分开）
         shell: pwsh
         run: |
-          $stage = 'stage'
-          New-Item -ItemType Directory -Force -Path 'dist', $stage | Out-Null
-          Copy-Item -Path "target/release/rutarget.exe", "target/release/rutarget-cli.exe", 'README.md', 'LICENSE', 'CHANGELOG.md' -Destination $stage/
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/rutarget-windows-x86_64.zip"
+          $gui = 'stage-gui'
+          $cli = 'stage-cli'
+          New-Item -ItemType Directory -Force -Path 'dist', $gui, $cli | Out-Null
+          # GUI 包：名字保持 rutarget-windows-x86_64.zip，应用内升级只拉这一份。
+          Copy-Item -Path 'target/release/rutarget.exe', 'README.md', 'LICENSE', 'CHANGELOG.md' -Destination $gui/
+          Compress-Archive -Path "$gui/*" -DestinationPath 'dist/rutarget-windows-x86_64.zip'
+          # CLI 包：独立资产，需要命令行时才下载，不混入 GUI 升级包。
+          Copy-Item -Path 'target/release/rutarget-cli.exe', 'README.md', 'LICENSE', 'CHANGELOG.md' -Destination $cli/
+          Compress-Archive -Path "$cli/*" -DestinationPath 'dist/rutarget-cli-windows-x86_64.zip'
 
       - name: 发布附件
         shell: pwsh

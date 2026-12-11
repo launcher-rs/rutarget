@@ -108,7 +108,7 @@ cargo test --workspace
 `.github/workflows/` 下有两条工作流：
 
 - **ci.yml**：push 到 `main`、PR 或手动触发时，在 Linux 上跑格式检查、`cargo clippy --workspace --all-targets -- -D warnings` 和全量单元测试。
-- **release.yml**：推 `v*` 标签发布正式版本，或手动触发滚动 `latest` 构建。产出 Windows 解压即用的压缩包（`rutarget-windows-x86_64.zip`），发布说明从 `CHANGELOG.md` 对应版本段落读取。应用内「检查更新」正是从这些 Release 资产拉取更新包。
+- **release.yml**：推 `v*` 标签发布正式版本，或手动触发滚动 `latest` 构建。产出两个 Windows 解压即用压缩包——`rutarget-windows-x86_64.zip`（图形界面）与 `rutarget-cli-windows-x86_64.zip`（命令行），两者分开；发布说明从 `CHANGELOG.md` 对应版本段落读取。应用内「检查更新」只拉取 GUI 包，不会下载命令行包。
 
 发布正式版本时，先同步更新工作区版本号（含 `Cargo.lock`）再打 `v<版本号>` 标签；工作流会校验标签与 `Cargo.toml` 版本一致，避免发出版本号对不上的包。各版本的变更记录见 [`CHANGELOG.md`](./CHANGELOG.md)。
 

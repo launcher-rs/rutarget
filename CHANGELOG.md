@@ -4,11 +4,11 @@
 
 ## [0.2.1] - 2026-12-11
 
-补丁版本：修复 Windows GUI 调用 `cargo clean` 弹出控制台窗口，并让 Windows 安装包同时提供命令行入口。
+补丁版本：修复 Windows GUI 调用 `cargo clean` 弹出控制台窗口，并将命令行工具作为独立安装包发布。
 
 ### 新增
 
-- **安装包包含 CLI**：release 打包现在同时产出图形界面 `rutarget.exe` 与命令行 `rutarget-cli.exe`，兑现 README 的 GUI + CLI 双入口承诺。
+- **CLI 独立发布包**：release 同时产出两个 Windows 包——`rutarget-windows-x86_64.zip`（图形界面）与 `rutarget-cli-windows-x86_64.zip`（命令行）。两者分开，应用内「检查更新」只下载 GUI 包，不会连 CLI 一起下载。
 
 ### 修复
 
