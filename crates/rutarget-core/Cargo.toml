@@ -13,6 +13,7 @@ ignore.workspace = true
 thiserror.workspace = true
 toasty.workspace = true
 toasty-driver-turso.workspace = true
+tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

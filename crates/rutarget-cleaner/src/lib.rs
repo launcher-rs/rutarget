@@ -20,8 +20,10 @@ pub enum CleanLevel {
     Debug,
     /// 删 release 系构建产物
     Release,
-    /// 删除全部构建产物（等价 cargo clean，但按字节统计，可给出实时进度）
+    /// 用内置算法删除全部构建产物（按字节统计，可给出实时进度，不等待 cargo 锁）
     All,
+    /// 调用官方 `cargo clean` 删除全部产物（会等待 target 锁，无细粒度进度）
+    CargoAll,
 }
 
 impl CleanLevel {
@@ -32,6 +34,7 @@ impl CleanLevel {
             CleanLevel::Debug => "debug 产物",
             CleanLevel::Release => "release 产物",
             CleanLevel::All => "全部产物",
+            CleanLevel::CargoAll => "官方 cargo clean（等待锁）",
         }
     }
 }
@@ -71,8 +74,9 @@ pub fn clean_detailed(project_path: &Path, level: CleanLevel) -> Result<CleanRes
 /// 带进度回调的清理：`on_freed` 在删除过程中被反复调用，参数是**本次调用新增**
 /// 释放的 (字节数, 文件数)，调用方累加即得已释放总量，可据此驱动进度。
 ///
-/// 不调用 `cargo clean` 子进程：那会去抢 target 目录锁，一旦有别处的 `cargo build`
+/// 默认不调用 `cargo clean` 子进程：那会去抢 target 目录锁，一旦有别处的 `cargo build`
 /// 正在跑就会一直等锁，看起来像卡死。这里直接删目录，遇到被占用的文件只记录并跳过。
+/// `CleanLevel::CargoAll` 是显式例外：调用官方 cargo clean，适合确认没有其他 cargo 在跑的场景。
 pub fn clean_detailed_with_progress(
     project_path: &Path,
     level: CleanLevel,
@@ -111,11 +115,14 @@ pub fn clean_detailed_with_progress(
             }
         }
         CleanLevel::All => {
-            // 整棵删除每个 target 目录，等价 cargo clean 的效果；
+            // 整棵删除每个 target 目录，达到与 cargo clean 相同的结果；
             // 逐文件累加字节，便于界面显示「已释放 / 总量」的实时进度。
             for target in &targets {
                 merge_result(&mut result, remove_if_dir_progress(target, on_freed));
             }
+        }
+        CleanLevel::CargoAll => {
+            merge_result(&mut result, clean_with_cargo_all(project_path, on_freed)?);
         }
     }
     Ok(result)
@@ -126,6 +133,102 @@ fn merge_result(total: &mut CleanResult, part: CleanResult) {
     total.freed += part.freed;
     total.files += part.files;
     total.failures.extend(part.failures);
+}
+
+/// 显式调用官方 `cargo clean`，清理每个 target 目录。
+///
+/// 这是给用户主动选择的“语义最权威但可能等待锁”的路径。cargo clean 没有
+/// 细粒度进度回调，因此这里在前后各统计一次体积，把释放量作为一次进度上报。
+fn clean_with_cargo_all(
+    project_path: &Path,
+    on_freed: &mut dyn FnMut(u64, u64),
+) -> Result<CleanResult> {
+    let manifest = project_path.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Err(rutarget_core::Error::Message(format!(
+            "找不到 Cargo.toml：{}",
+            manifest.display()
+        )));
+    }
+    let targets: Vec<PathBuf> = targetdir::all(project_path)
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .collect();
+    if targets.is_empty() {
+        return Ok(CleanResult::default());
+    }
+
+    let stats = |dir: &Path| {
+        let mut latest = None;
+        rutarget_core::fsutil::directory_stats_cancellable_with_progress(
+            dir,
+            &mut latest,
+            &rutarget_core::CancelToken::default(),
+            None,
+            None,
+        )
+    };
+    let (mut before_bytes, mut before_files) = (0u64, 0u64);
+    for target in &targets {
+        let (bytes, files) = stats(target);
+        before_bytes += bytes;
+        before_files += files;
+    }
+
+    // GUI 从资源管理器启动时 PATH 里未必有 cargo；优先使用进程自带的 CARGO 变量。
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut failures = Vec::new();
+    for target in &targets {
+        let output = std::process::Command::new(&cargo)
+            .arg("clean")
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(target)
+            .arg("--quiet")
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let message = if detail.is_empty() {
+                    format!("cargo clean 退出码 {:?}", out.status.code())
+                } else {
+                    detail
+                };
+                failures.push(CleanFailure {
+                    path: target.clone(),
+                    kind: diagnose::classify_failure(&message),
+                    message,
+                });
+            }
+            Err(err) => {
+                let message = format!("启动 cargo clean 失败: {err}");
+                failures.push(CleanFailure {
+                    path: target.clone(),
+                    kind: diagnose::classify_failure(&message),
+                    message,
+                });
+            }
+        }
+    }
+
+    let (mut after_bytes, mut after_files) = (0u64, 0u64);
+    for target in &targets {
+        let (bytes, files) = stats(target);
+        after_bytes += bytes;
+        after_files += files;
+    }
+    let freed = before_bytes.saturating_sub(after_bytes);
+    let files = before_files.saturating_sub(after_files);
+    if freed > 0 || files > 0 {
+        on_freed(freed, files);
+    }
+    Ok(CleanResult {
+        freed,
+        files,
+        failures,
+    })
 }
 
 /// 删除 target 下的 incremental 缓存目录。
@@ -219,9 +322,21 @@ fn read_dirs(path: &Path) -> Vec<std::path::PathBuf> {
 
 /// 单个删除块的目标体积：块越小进度越细，但拆块本身就是一次遍历，取 512 MB 折中
 const CLEAN_CHUNK_BYTES: u64 = 512 * 1024 * 1024;
-/// 并行删除线程数上限：删除本身受杀软逐文件扫描限制，多开线程能明显缩短总耗时，
-/// 但太多会在机械盘上互相拖慢，4 路是安全值。
-const CLEAN_WORKERS: usize = 4;
+/// 并行删除线程数：按 CPU 可用并行度自动取值，但不直接使用系统最大线程数。
+///
+/// 删除主要受磁盘与杀软逐文件扫描限制，不是 CPU 密集；太多线程只会增加随机
+/// I/O 争抢和 Defender 排队，因此限制在 2~8 之间。4 核取 4（此前的实测值），
+/// 8 核及以上取 8，低核机器至少保留 2 路以掩盖单文件等待。
+const CLEAN_WORKERS_MIN: usize = 2;
+const CLEAN_WORKERS_MAX: usize = 8;
+
+fn clean_worker_count(chunks: usize) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cpus.clamp(CLEAN_WORKERS_MIN, CLEAN_WORKERS_MAX)
+        .min(chunks.max(1))
+}
 
 /// 一个待删块：目录及其已知体积/文件数（体积由拆块时的一次遍历得到）
 struct CleanChunk {
@@ -300,7 +415,7 @@ fn run_chunks_parallel(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, mpsc};
 
-    let workers = CLEAN_WORKERS.min(chunks.len()).max(1);
+    let workers = clean_worker_count(chunks.len());
     let (tx, rx) = mpsc::channel::<(u64, u64)>();
     let queue = std::sync::Arc::new(chunks);
     let next = AtomicUsize::new(0);
@@ -456,6 +571,16 @@ fn remove_tree_best_effort_progress(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn clean_worker_count_is_bounded() {
+        let workers = clean_worker_count(64);
+        assert!(workers >= CLEAN_WORKERS_MIN);
+        assert!(workers <= CLEAN_WORKERS_MAX);
+        // 没有块时至少保留 1，避免 0 线程
+        assert_eq!(clean_worker_count(0), 1);
+        assert_eq!(CleanLevel::CargoAll.label(), "官方 cargo clean（等待锁）");
+    }
 
     /// 构造一个含增量缓存与 debug/release 产物的 target 布局
     fn make_target(root: &Path) {

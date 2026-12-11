@@ -1,8 +1,9 @@
 //! 历史存储：toasty（异步 ORM）+ turso（SQLite 兼容引擎）保存项目扫描快照与设置。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fsutil::{normalize_separators, project_key};
 use crate::model::{HistoryEntry, ProjectInfo};
@@ -11,6 +12,41 @@ use crate::{Error, Result};
 
 /// 体积缓存存储在 settings 表中的键名
 const TARGET_CACHE_KEY: &str = "target_cache_v1";
+
+/// 进程内写库串行锁：扫描收尾、清理后重算、设置保存共用同一个 Store，
+/// 但它们是不同异步任务，SQLite 同一时刻只允许一个写者。先把写操作排成队，
+/// 从根源上避免自己跟自己抢锁。
+static DB_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 写事务遇到 busy / serialization failure 时的最长重试时间。
+///
+/// 进程内写已由 `DB_WRITE_LOCK` 串行化；这里的重试只兜底外部进程偶发占用。
+const DB_WRITE_RETRY_FOR: Duration = Duration::from_secs(3);
+
+/// 是否为可重试的写冲突（SQLite busy / serialization failure）。
+fn is_retryable_db_error(err: &Error) -> bool {
+    matches!(err, Error::Db(e) if e.is_serialization_failure())
+}
+
+/// 写操作统一包装：先在进程内排队，再对外部偶发锁冲突做退避重试。
+async fn retry_db_write<T, F, Fut>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let _guard = DB_WRITE_LOCK.lock().await;
+    let deadline = Instant::now() + DB_WRITE_RETRY_FOR;
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match op().await {
+            Err(err) if is_retryable_db_error(&err) && Instant::now() < deadline => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
+}
 
 /// 项目最新快照（用于 `rutarget list` 与 GUI 列表）
 #[derive(Debug, Clone)]
@@ -107,51 +143,54 @@ impl Store {
     /// 记录一次扫描结果（upsert 项目 + 追加快照，单事务）
     pub async fn record_scan(&self, infos: &[ProjectInfo]) -> Result<()> {
         let now = to_unix(SystemTime::now());
-        let mut db = self.db.clone();
-        let mut tx = db.transaction().await?;
-        for info in infos {
-            // 统一分隔符后再 upsert，避免同一路径的 `/` 与 `\` 写法各占一行
-            let path = normalize_separators(&info.path)
-                .to_string_lossy()
-                .into_owned();
-            let last_build = info.last_build.map(to_unix);
-            let project = Project::upsert_by_path(path)
-                .name(info.name.clone())
-                .last_scan(now)
-                .last_build(last_build)
+        retry_db_write(|| async {
+            let mut db = self.db.clone();
+            let mut tx = db.transaction().await?;
+            for info in infos {
+                // 统一分隔符后再 upsert，避免同一路径的 `/` 与 `\` 写法各占一行
+                let path = normalize_separators(&info.path)
+                    .to_string_lossy()
+                    .into_owned();
+                let last_build = info.last_build.map(to_unix);
+                let project = Project::upsert_by_path(path)
+                    .name(info.name.clone())
+                    .last_scan(now)
+                    .last_build(last_build)
+                    .exec(&mut tx)
+                    .await?;
+                let (debug, release, incremental) = match &info.breakdown {
+                    Some(b) => (b.debug_size(), b.release_size(), b.incremental_size()),
+                    None => (0, 0, 0),
+                };
+                // 与最新快照大小一致则不新增历史行，避免无意义的重复记录
+                let latest = TargetStat::filter_by_project_id(project.id)
+                    .order_by(TargetStat::fields().id().desc())
+                    .first()
+                    .exec(&mut tx)
+                    .await?;
+                if let Some(prev) = latest
+                    && prev.size == info.target_size as i64
+                    && prev.debug_size == debug as i64
+                    && prev.release_size == release as i64
+                    && prev.incremental_size == incremental as i64
+                {
+                    continue;
+                }
+                toasty::create!(TargetStat {
+                    project_id: project.id,
+                    size: info.target_size as i64,
+                    debug_size: debug as i64,
+                    release_size: release as i64,
+                    incremental_size: incremental as i64,
+                    time: now,
+                })
                 .exec(&mut tx)
                 .await?;
-            let (debug, release, incremental) = match &info.breakdown {
-                Some(b) => (b.debug_size(), b.release_size(), b.incremental_size()),
-                None => (0, 0, 0),
-            };
-            // 与最新快照大小一致则不新增历史行，避免无意义的重复记录
-            let latest = TargetStat::filter_by_project_id(project.id)
-                .order_by(TargetStat::fields().id().desc())
-                .first()
-                .exec(&mut tx)
-                .await?;
-            if let Some(prev) = latest
-                && prev.size == info.target_size as i64
-                && prev.debug_size == debug as i64
-                && prev.release_size == release as i64
-                && prev.incremental_size == incremental as i64
-            {
-                continue;
             }
-            toasty::create!(TargetStat {
-                project_id: project.id,
-                size: info.target_size as i64,
-                debug_size: debug as i64,
-                release_size: release as i64,
-                incremental_size: incremental as i64,
-                time: now,
-            })
-            .exec(&mut tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
     }
 
     /// 读取全部项目的最新快照（按大小降序）
@@ -220,11 +259,14 @@ impl Store {
 
     /// 清除全部大小历史快照（保留项目登记，下次扫描重新开始记录）
     pub async fn clear_history(&self) -> Result<()> {
-        let mut db = self.db.clone();
-        toasty::sql::statement("DELETE FROM target_stats")
-            .exec(&mut db)
-            .await?;
-        Ok(())
+        retry_db_write(|| async {
+            let mut db = self.db.clone();
+            toasty::sql::statement("DELETE FROM target_stats")
+                .exec(&mut db)
+                .await?;
+            Ok(())
+        })
+        .await
     }
 
     /// 读取体积缓存（浅层指纹 -> 上次统计的大小/分解），损坏或缺失时返回空。
@@ -256,12 +298,15 @@ impl Store {
 
     /// 写入设置项
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let mut db = self.db.clone();
-        Setting::upsert_by_key(key)
-            .value(value)
-            .exec(&mut db)
-            .await?;
-        Ok(())
+        retry_db_write(|| async {
+            let mut db = self.db.clone();
+            Setting::upsert_by_key(key)
+                .value(value)
+                .exec(&mut db)
+                .await?;
+            Ok(())
+        })
+        .await
     }
 }
 

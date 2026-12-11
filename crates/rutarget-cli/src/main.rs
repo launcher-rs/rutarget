@@ -43,9 +43,12 @@ enum Commands {
         /// 清理 release 构建产物
         #[arg(long)]
         release: bool,
-        /// 全部清理（等价 cargo clean）
+        /// 全部清理（内置算法，删除 target 构建产物）
         #[arg(long)]
         all: bool,
+        /// 调用官方 cargo clean（可能等待 target 锁）
+        #[arg(long)]
+        cargo_clean: bool,
     },
     /// 查看项目 target 大小历史
     History {
@@ -69,8 +72,11 @@ async fn main() {
             debug,
             release,
             all,
+            cargo_clean,
         } => {
-            let level = if all {
+            let level = if cargo_clean {
+                CleanLevel::CargoAll
+            } else if all {
                 CleanLevel::All
             } else if release {
                 CleanLevel::Release

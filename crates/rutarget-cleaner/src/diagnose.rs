@@ -164,7 +164,7 @@ fn has_os_error(text: &str, code: u32) -> bool {
     text.contains(&format!("os error {code}"))
 }
 
-/// 从 cargo clean 的 stderr 中提取失败文件路径
+/// 从命令行清理输出中提取失败文件路径（兼容历史日志格式）
 pub fn failed_path(stderr: &str) -> Option<PathBuf> {
     for line in stderr.lines() {
         if !line.contains("failed to remove") && !line.contains("error:") {

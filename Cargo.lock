@@ -289,7 +289,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -300,7 +300,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1416,7 +1416,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -2137,7 +2137,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2368,7 +2368,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2885,6 +2885,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "getopts"
+version = "0.2.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfe4fbac503b8d1f88e6676011885f34b7174f46e59956bba534ba83abded4df"
+dependencies = [
+ "unicode-width 0.2.3",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2978,7 +2987,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4291,7 +4300,7 @@ checksum = "5f98efec8807c63c752b5bd61f862c165c115b0a35685bdcfd9238c7aeb592b7"
 dependencies = [
  "cfg-if",
  "miette-derive",
- "unicode-width",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -4519,7 +4528,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5466,7 +5475,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.12.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5481,6 +5490,25 @@ dependencies = [
  "ar_archive_writer",
  "cc",
 ]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "getopts",
+ "memchr",
+ "pulldown-cmark-escape",
+ "unicase",
+]
+
+[[package]]
+name = "pulldown-cmark-escape"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 
 [[package]]
 name = "pxfm"
@@ -5557,7 +5585,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5946,7 +5974,7 @@ dependencies = [
 [[package]]
 name = "rgpui"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -5988,6 +6016,7 @@ dependencies = [
  "heapless",
  "http",
  "http-body",
+ "icu_properties",
  "icu_segmenter",
  "image",
  "indexmap",
@@ -6006,7 +6035,6 @@ dependencies = [
  "parking",
  "parking_lot 0.13.0",
  "paste",
- "pathfinder_geometry",
  "percent-encoding",
  "pin-project",
  "pollster",
@@ -6064,7 +6092,7 @@ dependencies = [
 [[package]]
 name = "rgpui-android"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -6089,7 +6117,7 @@ dependencies = [
 [[package]]
 name = "rgpui-dom"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "js-sys",
  "rgpui",
@@ -6141,25 +6169,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "rgpui-ios"
-version = "0.0.1"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
-dependencies = [
- "anyhow",
- "futures",
- "log",
- "objc2 0.6.5",
- "parking_lot 0.13.0",
- "raw-window-handle",
- "rgpui",
- "uuid",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "rgpui-linux"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -6199,15 +6211,14 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
- "x11-clipboard",
- "x11rb 0.14.0",
+ "x11rb",
  "xkbcommon",
 ]
 
 [[package]]
 name = "rgpui-macos"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -6253,7 +6264,7 @@ dependencies = [
 [[package]]
 name = "rgpui-macros"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -6262,14 +6273,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgpui-markdown"
+version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
+dependencies = [
+ "pulldown-cmark",
+ "rgpui",
+]
+
+[[package]]
 name = "rgpui-platform"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "console_error_panic_hook",
  "rgpui",
  "rgpui-android",
- "rgpui-ios",
  "rgpui-linux",
  "rgpui-macos",
  "rgpui-web",
@@ -6279,7 +6298,7 @@ dependencies = [
 [[package]]
 name = "rgpui-web"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "anyhow",
  "futures",
@@ -6301,7 +6320,7 @@ dependencies = [
 [[package]]
 name = "rgpui-wgpu"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -6332,7 +6351,7 @@ dependencies = [
 [[package]]
 name = "rgpui-windows"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#43163416d6a2f851ce4bb7c7f728fd416eba138b"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#18984b82d30cb3ad4f71b5edc7a3dc2334a46377"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -6368,7 +6387,7 @@ dependencies = [
  "log",
  "rgpui-xim-ctext",
  "rgpui-xim-parser",
- "x11rb 0.14.0",
+ "x11rb",
 ]
 
 [[package]]
@@ -6548,7 +6567,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6606,7 +6625,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6642,6 +6661,7 @@ dependencies = [
  "embed-resource",
  "rgpui",
  "rgpui-extra",
+ "rgpui-markdown",
  "rgpui-platform",
  "rutarget-cleaner",
  "rutarget-core",
@@ -7752,7 +7772,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8579,6 +8599,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
 
 [[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
 name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9249,7 +9275,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -9722,7 +9748,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9772,27 +9798,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "x11-clipboard"
-version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "662d74b3d77e396b8e5beb00b9cad6a9eccf40b2ef68cc858784b14c41d535a3"
-dependencies = [
- "libc",
- "x11rb 0.13.2",
-]
-
-[[package]]
-name = "x11rb"
-version = "0.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
-dependencies = [
- "gethostname",
- "rustix 1.1.6",
- "x11rb-protocol 0.13.2",
-]
-
-[[package]]
 name = "x11rb"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9802,15 +9807,9 @@ dependencies = [
  "gethostname",
  "libc",
  "rustix 1.1.6",
- "x11rb-protocol 0.14.0",
+ "x11rb-protocol",
  "xcursor",
 ]
-
-[[package]]
-name = "x11rb-protocol"
-version = "0.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "x11rb-protocol"

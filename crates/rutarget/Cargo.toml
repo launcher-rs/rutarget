@@ -9,6 +9,8 @@ repository = "https://github.com/launcher-rs/rutarget"
 [dependencies]
 rgpui = { workspace = true, features = ["tokio"] }
 rgpui-platform.workspace = true
+# 内置文档查看器：Markdown 渲染组件，与主程序使用同一 git 源/分支保证 rgpui 类型统一
+rgpui-markdown = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 # 更新组件：ui feature 提供更新对话框与状态栏进度模型；rgpui 版本与主程序统一。
 rgpui-extra = { workspace = true, features = ["ui"] }
 anyhow = "1"

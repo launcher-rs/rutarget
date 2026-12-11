@@ -391,6 +391,11 @@ impl Scanner {
             let path = entry.path();
             if path.join("Cargo.toml").is_file() {
                 let dir = path.to_path_buf();
+                // 流式阶段即过滤 workspace 成员：让“已发现 N 个”显示真实项目数，
+                // 而不是把 workspace 下的每个 crate 也算进去（那样会虚高到上百个）。
+                if is_workspace_member_like(&dir) {
+                    continue;
+                }
                 let key = project_key(&dir);
                 let mut seen_g = seen.lock().unwrap_or_else(|e| e.into_inner());
                 if !seen_g.insert(key) {
@@ -435,6 +440,28 @@ fn is_skipped_path(depth: usize, name: &std::ffi::OsStr) -> bool {
     }
     let name = name.to_string_lossy();
     SKIP_DIRS.contains(&name.as_ref())
+}
+
+/// 是否为疑似 workspace 成员（不单独列出）。
+///
+/// 判定与 UI 流式填充保持一致：自身无自有 target 产物目录，且某个祖先目录
+/// 也是 Rust 项目（含 Cargo.toml）。这样在发现阶段就能过滤，使进度里的
+/// “已发现 N 个”反映真实项目数，而不是 workspace 内每个 crate 都算一个。
+///
+/// 注意：这里用文件系统检查祖先（而非已发现集合），因此可流式判定、无需等
+/// 所有根目录遍历完成；最终结果仍由 `filter_workspace_members` 再收敛一次。
+pub fn is_workspace_member_like(dir: &Path) -> bool {
+    if targetdir::resolve(dir).is_dir() {
+        return false;
+    }
+    let mut ancestor = dir.parent();
+    while let Some(parent) = ancestor {
+        if parent.join("Cargo.toml").is_file() {
+            return true;
+        }
+        ancestor = parent.parent();
+    }
+    false
 }
 
 /// 过滤 workspace 成员：无自有 target 目录且祖先也是项目目录的不单独列出
@@ -493,6 +520,27 @@ mod tests {
         assert!(names.contains(&"ws".to_string()));
         assert!(names.contains(&"b".to_string()));
         assert!(!names.contains(&"m".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_member_like_detects_nested_projects() {
+        let root =
+            std::env::temp_dir().join(format!("rutarget-scan-member-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // workspace 根（自有 target）与无 target 的成员
+        fs::create_dir_all(root.join("ws/target")).unwrap();
+        fs::write(root.join("ws/Cargo.toml"), "[workspace]").unwrap();
+        fs::create_dir_all(root.join("ws/member")).unwrap();
+        fs::write(root.join("ws/member/Cargo.toml"), "[package]").unwrap();
+        // 独立项目（无 target、无祖先项目）
+        fs::create_dir_all(root.join("standalone")).unwrap();
+        fs::write(root.join("standalone/Cargo.toml"), "[package]").unwrap();
+
+        assert!(!is_workspace_member_like(&root.join("ws")));
+        assert!(is_workspace_member_like(&root.join("ws/member")));
+        assert!(!is_workspace_member_like(&root.join("standalone")));
 
         let _ = fs::remove_dir_all(&root);
     }

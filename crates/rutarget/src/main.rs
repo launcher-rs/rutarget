@@ -8,6 +8,7 @@
 //! 本 crate 的 `hot-reload` feature 转发 `rgpui/hot-reload`、bin 导出 `main`）。
 
 mod app;
+mod docs_view;
 mod update;
 mod update_ui;
 

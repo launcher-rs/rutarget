@@ -21,7 +21,7 @@ dirs = "5"
 thiserror = "2"
 toasty = { version = "0.12", features = ["turso"] }
 toasty-driver-turso = "0.12"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 walkdir = "2"
 ignore = "0.4"
 

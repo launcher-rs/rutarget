@@ -36,6 +36,25 @@ fn project_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// 状态栏的次要描述：扫描正在进行时附在清理提示之后。
+///
+/// 统一由 `refresh_status` 派生，不让扫描定时器和清理轮询各自直接写 `status`，
+/// 否则两者并发时会互相覆盖，出现「正在清理 / 正在统计」来回跳。
+#[derive(Clone, Default)]
+struct ScanStatusNote {
+    detail: Option<SharedString>,
+}
+
+/// 状态栏文案合成：清理优先，扫描作为次要信息附加。
+fn status_from_parts(clean: Option<&SharedString>, scan: Option<&SharedString>) -> SharedString {
+    match (clean, scan) {
+        (Some(clean), Some(scan)) => format!("{clean} · {scan}").into(),
+        (Some(clean), None) => clean.clone(),
+        (None, Some(scan)) => scan.clone(),
+        (None, None) => "就绪".into(),
+    }
+}
+
 /// 清理进度快照：当前项目已删字节/文件数与预计总量，用于状态栏文案和进度条。
 #[derive(Clone)]
 struct CleanProgress {
@@ -45,6 +64,8 @@ struct CleanProgress {
     total: usize,
     /// 当前项目名
     name: String,
+    /// 当前项目 key（用于把百分比显示到正确的项目行）
+    key: String,
     /// 当前项目已释放字节
     freed: u64,
     /// 当前项目预计可释放字节（分母；已知 target 大小时才有意义）
@@ -53,6 +74,8 @@ struct CleanProgress {
     files: u64,
     /// 当前项目 target 里的文件总数（扫描时统计，0 表示未知）
     files_total: u64,
+    /// 清理级别：cargo clean 路径没有细粒度进度，文案单独处理
+    level: CleanLevel,
     /// 本项清理开始时刻（用于算速度与剩余时间）
     started: std::time::Instant,
 }
@@ -63,6 +86,9 @@ impl CleanProgress {
     /// 优先用「文件数」：删 7 GB 但只有几千个文件时字节进度会一次跳很多，
     /// 文件数进度更平滑；没有文件总数时才退回字节进度。
     fn ratio(&self) -> Option<f32> {
+        if self.level == CleanLevel::CargoAll {
+            return None;
+        }
         if self.files_total > 0 {
             return Some((self.files as f32 / self.files_total as f32).clamp(0.0, 1.0));
         }
@@ -78,6 +104,13 @@ fn clean_status_text(p: &CleanProgress, freed_total: u64) -> String {
     } else {
         format!("正在清理 {}", p.name)
     };
+    if p.level == CleanLevel::CargoAll {
+        let elapsed = p.started.elapsed().as_secs_f64();
+        return format!(
+            "{text} · 正在执行 cargo clean（可能等待 target 锁，无实时进度）… 已等待 {}",
+            format_duration(elapsed as u64)
+        );
+    }
     if let Some(ratio) = p.ratio() {
         text.push_str(&format!(" · {}%", (ratio * 100.0).round() as u32));
     }
@@ -343,7 +376,7 @@ fn format_clean_failures(failures: &[rutarget_cleaner::CleanFailure]) -> String 
 }
 
 /// 检测待清理项目是否有正在运行的程序占用，生成对话框提醒文案
-fn busy_note(paths: &[PathBuf]) -> String {
+fn busy_note(paths: &[PathBuf], level: CleanLevel) -> String {
     let mut busy_files = Vec::new();
     for path in paths {
         busy_files.extend(detect_in_use(path));
@@ -365,8 +398,13 @@ fn busy_note(paths: &[PathBuf]) -> String {
     } else {
         String::new()
     };
+    let action = if level == CleanLevel::CargoAll {
+        "官方 cargo clean 会等待 target 锁，可能长时间无响应；内置清理则会跳过被占用文件。"
+    } else {
+        "将使用内置清理逐个跳过被占用文件；如需全部删除，请先关闭相关程序后重试。"
+    };
     format!(
-        "\n\n⚠ 检测到 {} 个构建产物正被占用（{}{}），可能有程序正在运行。建议先关闭相关程序，否则这些文件可能无法删除。",
+        "\n\n⚠ 检测到 {} 个构建产物正被占用（{}{}），可能有程序正在运行。{action}",
         busy_files.len(),
         names.join("、"),
         more
@@ -374,7 +412,12 @@ fn busy_note(paths: &[PathBuf]) -> String {
 }
 
 /// 从弱引用读取指定行的项目路径并检测占用
-fn busy_note_for_rows(this: &WeakEntity<RutargetApp>, rows: &[usize], cx: &App) -> String {
+fn busy_note_for_rows(
+    this: &WeakEntity<RutargetApp>,
+    rows: &[usize],
+    level: CleanLevel,
+    cx: &App,
+) -> String {
     let Some(entity) = this.upgrade() else {
         return String::new();
     };
@@ -383,11 +426,11 @@ fn busy_note_for_rows(this: &WeakEntity<RutargetApp>, rows: &[usize], cx: &App) 
         .iter()
         .filter_map(|&ix| app.rows.get(ix).map(|row| row.info.path.clone()))
         .collect();
-    busy_note(&paths)
+    busy_note(&paths, level)
 }
 
 /// 从弱引用读取所有勾选行的路径并检测占用
-fn busy_note_for_selected(this: &WeakEntity<RutargetApp>, cx: &App) -> String {
+fn busy_note_for_selected(this: &WeakEntity<RutargetApp>, level: CleanLevel, cx: &App) -> String {
     let Some(entity) = this.upgrade() else {
         return String::new();
     };
@@ -398,7 +441,7 @@ fn busy_note_for_selected(this: &WeakEntity<RutargetApp>, cx: &App) -> String {
         .filter(|row| row.selected)
         .map(|row| row.info.path.clone())
         .collect();
-    busy_note(&paths)
+    busy_note(&paths, level)
 }
 
 /// 弹出清理确认对话框（详情面板与右键菜单共用）
@@ -412,10 +455,14 @@ fn open_clean_dialog(
     cx: &mut App,
 ) {
     // 清理前检测是否有程序正在运行占用构建产物，给出醒目提醒
-    let busy_note = busy_note_for_rows(&this, &[ix], cx);
+    let busy_note = busy_note_for_rows(&this, &[ix], level, cx);
+    let action = if level == CleanLevel::CargoAll {
+        format!("将调用官方 cargo clean 删除 {name} 的全部构建产物（可能等待 target 锁）")
+    } else {
+        format!("将删除 {name} 的{}", level.label())
+    };
     let desc = SharedString::from(format!(
-        "将删除 {name} 的{}。不会影响源码，下次构建自动重建。{busy_note}",
-        level.label()
+        "{action}。不会影响源码，下次构建自动重建。{busy_note}"
     ));
     window.open_alert_dialog(cx, move |alert, _, _| {
         let this = this.clone();
@@ -451,11 +498,13 @@ fn open_batch_clean_dialog(
     cx: &mut App,
 ) {
     // 批量清理前检测勾选项目中是否有正在运行的程序占用
-    let note = busy_note_for_selected(&this, cx);
-    let desc = SharedString::from(format!(
-        "将清理 {count} 个项目的{}。不会影响源码，下次构建自动重建。{note}",
-        level.label()
-    ));
+    let note = busy_note_for_selected(&this, level, cx);
+    let action = if level == CleanLevel::CargoAll {
+        format!("将调用官方 cargo clean 清理 {count} 个项目的全部构建产物（可能等待 target 锁）")
+    } else {
+        format!("将清理 {count} 个项目的{}", level.label())
+    };
+    let desc = SharedString::from(format!("{action}。不会影响源码，下次构建自动重建。{note}"));
     window.open_alert_dialog(cx, move |alert, _, _| {
         let this = this.clone();
         alert
@@ -829,8 +878,12 @@ pub struct RutargetApp {
     scan_pending: bool,
     /// 项目发现深度（1~8 层，默认 3；可在「扫描目录」菜单调整）
     scan_depth: usize,
-    /// 状态栏文案
+    /// 状态栏主文案（由 `refresh_status` 统一派生）
     status: SharedString,
+    /// 扫描中的简短/详细文案，供清理并发时合并显示
+    scan_status: ScanStatusNote,
+    /// 清理过程中的状态栏文案；有值时优先于扫描提示
+    clean_status: Option<SharedString>,
     /// 历史存储（未打开数据库时为 None）
     store: Option<Store>,
     /// 详情面板的大小历史缓存（异步加载，恒为当前选中项目）
@@ -1032,6 +1085,8 @@ impl RutargetApp {
             scan_pending: false,
             scan_depth,
             status: "就绪".into(),
+            scan_status: ScanStatusNote::default(),
+            clean_status: None,
             store,
             history: Vec::new(),
             history_task: None,
@@ -1065,7 +1120,7 @@ impl RutargetApp {
         if !app.roots.is_empty() {
             app.start_scan(cx);
             if has_cached {
-                app.status = "正在扫描（先显示上次扫描结果）…".into();
+                app.set_scan_status("正在扫描（先显示上次扫描结果）…");
                 cx.notify();
             }
         }
@@ -1358,20 +1413,10 @@ impl RutargetApp {
             if self.rows.iter().any(|r| project_key(&r.info.path) == key) {
                 continue;
             }
-            // Skip likely workspace members during streaming; final filtered result will reconcile.
-            if !rutarget_core::targetdir::resolve(&dir).is_dir() {
-                let mut ancestor = dir.parent();
-                let mut nested_member = false;
-                while let Some(p) = ancestor {
-                    if p.join("Cargo.toml").is_file() {
-                        nested_member = true;
-                        break;
-                    }
-                    ancestor = p.parent();
-                }
-                if nested_member {
-                    continue;
-                }
+            // 跳过疑似 workspace 成员；scanner 发现阶段已过滤，这里做防御性二次过滤，
+            // 与最终收敛用同一判定，避免流式行与最终列表不一致。
+            if rutarget_scanner::is_workspace_member_like(&dir) {
+                continue;
             }
             let name = dir
                 .file_name()
@@ -1436,12 +1481,11 @@ impl RutargetApp {
         self.scan_cancel.reset();
         let cancel = self.scan_cancel.clone();
         self.scanning = true;
-        self.status = if roots.len() == 1 {
+        self.set_scan_status(if roots.len() == 1 {
             format!("正在扫描 {} ...", roots[0].display())
         } else {
             format!("正在扫描 {} 个目录 ...", roots.len())
-        }
-        .into();
+        });
         cx.notify();
         let root_str = roots
             .iter()
@@ -1484,17 +1528,13 @@ impl RutargetApp {
                             {
                                 // 扫描与清理可以同时进行：有清理任务时把清理提示放到前面，
                                 // 不要每 120ms 用扫描进度把「正在清理…」覆盖掉。
-                                let cleaning_n =
-                                    this.scan_cleaning_keys.lock().map(|g| g.len()).unwrap_or(0);
                                 match g.phase {
                                     ScanPhase::Discovering => {
-                                        let text =
-                                            format!("正在发现项目… 已发现 {} 个", g.discovered);
-                                        this.status = if cleaning_n > 0 {
-                                            format!("正在清理 {cleaning_n} 个项目… · {text}").into()
-                                        } else {
-                                            text.into()
-                                        };
+                                        let text: SharedString =
+                                            format!("正在发现项目… 已发现 {} 个", g.discovered)
+                                                .into();
+                                        this.scan_status.detail = Some(text.clone());
+                                        this.refresh_status();
                                     }
                                     ScanPhase::Analyzing => {
                                         let total = g.pending;
@@ -1502,8 +1542,9 @@ impl RutargetApp {
                                         let name = g.current.as_deref().unwrap_or("");
                                         let live =
                                             g.live_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                                        let scan_text = if name.is_empty() {
+                                        let scan_text: SharedString = if name.is_empty() {
                                             format!("正在统计 target 大小… {}/{}", done, total)
+                                                .into()
                                         } else {
                                             format!(
                                                 "正在统计 target 大小… {}/{} ({name} · 已扫描 {})",
@@ -1511,15 +1552,10 @@ impl RutargetApp {
                                                 total,
                                                 format_size(live)
                                             )
+                                            .into()
                                         };
-                                        // 扫描与清理可以同时进行：有清理任务时把清理提示放到前面，
-                                        // 不要每 120ms 用扫描进度把「正在清理…」覆盖掉。
-                                        this.status = if cleaning_n > 0 {
-                                            format!("正在清理 {cleaning_n} 个项目… · {scan_text}")
-                                                .into()
-                                        } else {
-                                            scan_text.into()
-                                        };
+                                        this.scan_status.detail = Some(scan_text);
+                                        this.refresh_status();
                                         // 把实时大小写到当前项目行，数字持续增长即可
                                         // 让用户确认没有卡住；扫描完成后由准确结果覆盖。
                                         // 该行已被用户拉去清理时不再写入：清理会删掉目录，
@@ -1586,7 +1622,8 @@ impl RutargetApp {
                 this.update(cx, |this, cx| {
                     if generation == this.scan_generation {
                         this.scanning = false;
-                        this.status = "扫描已停止".into();
+                        this.scan_status.detail = None;
+                        this.set_scan_status("扫描已停止");
                         cx.notify();
                     }
                 })
@@ -1826,7 +1863,7 @@ impl RutargetApp {
                     this.target_cache = updated_cache.clone();
                     this.scanning = false;
                     this.scan_pending = false;
-                    this.status = "扫描已停止".into();
+                    this.set_scan_status("扫描已停止");
                     if let Some(store) = this.store.clone() {
                         let cache_to_save = this.target_cache.clone();
                         let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
@@ -1860,12 +1897,16 @@ impl RutargetApp {
                 } else {
                     String::new()
                 };
-                this.status = format!(
-                    "扫描完成：{} 个项目，target 合计 {}{reused}{suffix}",
-                    this.rows.len(),
-                    format_size(total),
-                )
-                .into();
+                this.scan_status = ScanStatusNote::default();
+                // 清理进行中时不打断清理提示；扫描结果已在列表中体现。
+                if this.clean_status.is_none() {
+                    this.status = format!(
+                        "扫描完成：{} 个项目，target 合计 {}{reused}{suffix}",
+                        this.rows.len(),
+                        format_size(total),
+                    )
+                    .into();
+                }
                 // 写入历史与缓存（tokio 后台执行，不阻塞界面）
                 if let Some(store) = this.store.clone() {
                     let infos: Vec<ProjectInfo> =
@@ -1886,10 +1927,9 @@ impl RutargetApp {
                         this.update(cx, |this, cx| {
                             match result {
                                 Ok(()) => this.refresh_history(cx),
-                                Err(err) => {
-                                    this.status =
-                                        format!("{}（历史记录失败: {err}）", this.status).into();
-                                }
+                                // 历史/缓存写入失败只记日志，不污染状态栏：
+                                // 扫描结果本身有效，用户无需看到底层数据库错误。
+                                Err(err) => eprintln!("写入扫描历史/缓存失败: {err}"),
                             }
                             cx.notify();
                         })
@@ -1929,7 +1969,7 @@ impl RutargetApp {
         for row in &mut self.rows {
             row.live_size = None;
         }
-        self.status = "已停止扫描".into();
+        self.set_scan_status("已停止扫描");
         cx.notify();
     }
 
@@ -2089,6 +2129,18 @@ impl RutargetApp {
         cx.notify();
     }
 
+    /// 设置扫描提示：有清理任务时作为次要信息附加，不抢占清理状态。
+    fn set_scan_status(&mut self, text: impl Into<SharedString>) {
+        self.scan_status.detail = Some(text.into());
+        self.refresh_status();
+    }
+
+    /// 根据「清理进度优先，扫描次要」的统一规则刷新状态栏。
+    fn refresh_status(&mut self) {
+        self.status =
+            status_from_parts(self.clean_status.as_ref(), self.scan_status.detail.as_ref());
+    }
+
     /// 清理单个项目
     fn start_clean(&mut self, ix: usize, level: CleanLevel, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(ix) else {
@@ -2169,19 +2221,22 @@ impl RutargetApp {
             }
         }
         let first_name = project_name(&targets[0]);
-        self.status = if total == 1 {
+        self.clean_status = Some(if total == 1 {
             format!("正在清理 {first_name}（{}）…", level.label()).into()
         } else {
             format!("正在清理 1/{total}：{first_name}（{}）…", level.label()).into()
-        };
+        });
+        self.refresh_status();
         self.clean_progress = Some(CleanProgress {
             index: 1,
             total,
             name: first_name,
+            key: keys[0].clone(),
             freed: 0,
             expected: expected[0],
             files: 0,
             files_total: expected_files[0],
+            level,
             started: std::time::Instant::now(),
         });
         cx.notify();
@@ -2214,18 +2269,22 @@ impl RutargetApp {
                             index: ix + 1,
                             total,
                             name: name.clone(),
+                            key: key.clone(),
                             freed: 0,
                             expected: expect,
                             files: 0,
                             files_total: expect_files,
+                            level,
                             started: std::time::Instant::now(),
                         });
-                        let text = this
-                            .clean_progress
-                            .as_ref()
-                            .map(|p| clean_status_text(p, freed_total))
-                            .unwrap_or_default();
-                        this.status = text.into();
+                        this.clean_status = Some(
+                            this.clean_progress
+                                .as_ref()
+                                .map(|p| clean_status_text(p, freed_total))
+                                .unwrap_or_default()
+                                .into(),
+                        );
+                        this.refresh_status();
                         cx.notify();
                     })
                     .ok();
@@ -2273,16 +2332,19 @@ impl RutargetApp {
                                     index: ix + 1,
                                     total,
                                     name: name.clone(),
+                                    key: key.clone(),
                                     freed,
                                     expected: expect,
                                     files,
                                     files_total: expect_files,
+                                    level,
                                     started: std::time::Instant::now(),
                                 },
                                 freed_total,
                             )
                         };
-                        this.status = text.into();
+                        this.clean_status = Some(text.into());
+                        this.refresh_status();
                         cx.notify();
                     })
                     .ok();
@@ -2294,7 +2356,9 @@ impl RutargetApp {
                 {
                     let name = name.clone();
                     this.update(cx, |this, cx| {
-                        this.status = format!("已删除 {name} 的 target，正在重新统计体积…").into();
+                        this.clean_status =
+                            Some(format!("已删除 {name} 的 target，正在重新统计体积…").into());
+                        this.refresh_status();
                         cx.notify();
                     })
                     .ok();
@@ -2347,7 +2411,8 @@ impl RutargetApp {
                         if let Some(err) = &failed {
                             text.push_str(&format!(" ⚠ 清理失败：{err}"));
                         }
-                        this.status = text.into();
+                        this.clean_status = Some(text.into());
+                        this.refresh_status();
                         cx.notify();
                     })
                     .ok();
@@ -2370,6 +2435,7 @@ impl RutargetApp {
                     )
                 };
                 text.push_str(&format_clean_failures(&failures));
+                this.clean_status = None;
                 this.status = text.into();
                 cx.notify();
             })
@@ -2691,7 +2757,8 @@ impl RutargetApp {
                             ("清理 incremental", CleanLevel::Incremental, false),
                             ("清理 debug", CleanLevel::Debug, false),
                             ("清理 release", CleanLevel::Release, false),
-                            ("清理全部（cargo clean）", CleanLevel::All, true),
+                            ("清理全部", CleanLevel::All, true),
+                            ("官方 cargo clean（等待锁）", CleanLevel::CargoAll, true),
                         ] {
                             let this = clean_this.clone();
                             menu = menu.item(
@@ -3148,7 +3215,37 @@ impl RutargetApp {
                                         let live = row.live_size.is_some()
                                             && this.scanning
                                             && !source.is_cleaning();
-                                        let (label, hint) = source.display(this.scanning, live);
+                                        let (base_label, base_hint) =
+                                            source.display(this.scanning, live);
+                                        // 正在清理的项目把百分比直接显示在状态列，
+                                        // 状态栏只保留一条主提示，两边不再抢同一块文字。
+                                        let row_key = project_key(&row.info.path);
+                                        let active_clean = if source == DataState::Cleaning {
+                                            this.clean_progress
+                                                .as_ref()
+                                                .filter(|p| p.key == row_key)
+                                        } else {
+                                            None
+                                        };
+                                        let (label, hint) = match active_clean {
+                                            Some(p) => match p.ratio() {
+                                                Some(ratio) => (
+                                                    format!("{:.0}%", (ratio * 100.).round()),
+                                                    format!(
+                                                        "{base_hint} · {}/{} · {}/{} 个文件",
+                                                        format_size(p.freed),
+                                                        format_size(p.expected),
+                                                        format_count(p.files),
+                                                        format_count(p.files_total)
+                                                    ),
+                                                ),
+                                                None => (
+                                                    base_label.to_string(),
+                                                    format!("{base_hint} · 正在执行 cargo clean（可能等待 target 锁）"),
+                                                ),
+                                            },
+                                            None => (base_label.to_string(), base_hint.to_string()),
+                                        };
                                         let cell = div()
                                             .id(("state", ix))
                                             .w(px(72.))
@@ -3169,7 +3266,7 @@ impl RutargetApp {
                                         };
                                         cell.child(SharedString::from(label)).tooltip(
                                             move |window, cx| {
-                                                Tooltip::new(SharedString::from(hint))
+                                                Tooltip::new(SharedString::from(hint.clone()))
                                                     .build(window, cx)
                                             },
                                         )
@@ -3216,9 +3313,10 @@ impl RutargetApp {
                                                 ),
                                                 ("清理选中项 debug", CleanLevel::Debug, false),
                                                 ("清理选中项 release", CleanLevel::Release, false),
+                                                ("清理选中项全部", CleanLevel::All, true),
                                                 (
-                                                    "清理选中项全部（cargo clean）",
-                                                    CleanLevel::All,
+                                                    "官方 cargo clean（等待锁）",
+                                                    CleanLevel::CargoAll,
                                                     true,
                                                 ),
                                             ] {
@@ -3316,7 +3414,12 @@ impl RutargetApp {
                                             ("清理 incremental", CleanLevel::Incremental, false),
                                             ("清理 debug", CleanLevel::Debug, false),
                                             ("清理 release", CleanLevel::Release, false),
-                                            ("清理全部（cargo clean）", CleanLevel::All, true),
+                                            ("清理全部", CleanLevel::All, true),
+                                            (
+                                                "官方 cargo clean（等待锁）",
+                                                CleanLevel::CargoAll,
+                                                true,
+                                            ),
                                         ] {
                                             let this = this.clone();
                                             let name = name.clone();
@@ -3700,9 +3803,20 @@ impl RutargetApp {
                                             ),
                                     )
                                     .child(
+                                        self.clean_button(
+                                            "clean-cargo-all",
+                                            ix,
+                                            CleanLevel::CargoAll,
+                                            "官方 cargo clean（等待锁）",
+                                            true,
+                                            cx,
+                                        )
+                                        .flex_1(),
+                                    )
+                                    .child(
                                         div().text_xs().text_color(hsla(0., 0., 0.55, 1.)).child(
                                             SharedString::from(
-                                                "推荐顺序：incremental → debug / release → 全部",
+                                                "推荐顺序：incremental → debug / release → 全部；cargo clean 仅在其他 cargo 空闲时使用",
                                             ),
                                         ),
                                     ),
@@ -4011,7 +4125,7 @@ impl RutargetApp {
                 }
             });
 
-        // 帮助菜单：集中放置「检查更新」与「关于」，与常规软件一致
+        // 帮助菜单：集中放置「检查更新」「文档」与「关于」，与常规软件一致
         let help_menu = Button::new("help-menu")
             .ghost()
             .small()
@@ -4019,7 +4133,7 @@ impl RutargetApp {
             .icon(IconName::Info)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();
-                move |menu, _window, _cx| {
+                move |menu, window, cx| {
                     let check_update_this = this.clone();
                     let menu = menu.item(
                         PopupMenuItem::new("检查更新…")
@@ -4029,6 +4143,31 @@ impl RutargetApp {
                                     .update(cx, |app, cx| app.check_for_updates(window, cx))
                                     .ok();
                             }),
+                    );
+                    // 文档子菜单：打开内置文档窗口（左侧竖排 tab + Markdown 渲染），
+                    // 文档源码编译进二进制，离线可用、与程序版本一致。
+                    let menu = menu.submenu_with_icon(
+                        Some(IconName::Info.into()),
+                        "文档",
+                        window,
+                        cx,
+                        move |menu, _, _| {
+                            let mut menu = menu;
+                            for (i, title) in crate::docs_view::doc_titles().enumerate() {
+                                menu = menu.item(
+                                    PopupMenuItem::new(SharedString::from(title)).on_click(
+                                        move |_, _, cx| {
+                                            if let Err(err) =
+                                                crate::docs_view::open_docs_window(cx, i)
+                                            {
+                                                eprintln!("打开文档窗口失败: {err}");
+                                            }
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        },
                     );
                     menu.item(
                         PopupMenuItem::new("关于 rutarget")
@@ -4279,5 +4418,19 @@ mod tests {
         assert_eq!(DataState::Refreshing.display(true, true).0, "统计中");
         // 扫描结束后回到正常文案
         assert_eq!(DataState::Refreshing.display(false, false).0, "未刷新");
+    }
+
+    /// 状态栏统一由清理/扫描两部分派生，清理永远在前且不会被扫描覆盖
+    #[test]
+    fn status_bar_clean_takes_priority_over_scan() {
+        let clean: SharedString = "正在清理 2/5：rgpui".into();
+        let scan: SharedString = "正在统计 target 大小… 3/20".into();
+        assert_eq!(
+            status_from_parts(Some(&clean), Some(&scan)),
+            SharedString::from("正在清理 2/5：rgpui · 正在统计 target 大小… 3/20")
+        );
+        assert_eq!(status_from_parts(Some(&clean), None), clean);
+        assert_eq!(status_from_parts(None, Some(&scan)), scan);
+        assert_eq!(status_from_parts(None, None), SharedString::from("就绪"));
     }
 }
