@@ -208,9 +208,11 @@ impl Scanner {
         let fingerprint = targetdir::shallow_fingerprint(&target_dirs).unwrap_or(0);
         let key = project_key(dir);
         let entry = cache.get(&key);
-        // 指纹一致：直接复用；不一致但有旧条目：先用旧值占位（标记"上次"），阶段 2 再刷新
+        // 指纹一致：直接复用；不一致但有旧条目：先用旧值占位（标记"上次"），阶段 2 再刷新。
+        // 多 target 项目（如 target + target-shim）同样可以命中：缓存里保存了
+        // 各目录的分项分解，不必为了拿明细而每次全量重扫。
         let cached = entry
-            .filter(|e| e.fingerprint == fingerprint && target_dirs.len() <= 1)
+            .filter(|e| e.fingerprint == fingerprint)
             .map(|e| project_info_from_cache(dir, name.clone(), target_dirs.clone(), e));
         let stale = entry
             .filter(|e| e.fingerprint != fingerprint)
@@ -553,6 +555,42 @@ mod tests {
         let prepared = Scanner::new().prepare_project(&root, &TargetCache::new());
         assert!(prepared.no_target, "无 target 目录应标记 no_target");
         assert_eq!(prepared.cached.unwrap().target_size, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 多 target 项目（target + target-shim）也应命中缓存，并保留分目录明细
+    #[test]
+    fn multi_target_project_reuses_cached_breakdowns() {
+        let root =
+            std::env::temp_dir().join(format!("rutarget-multitarget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("demo");
+        for (dir, size) in [
+            ("target/debug/deps", 100usize),
+            ("target-shim/debug/deps", 50),
+        ] {
+            let deps = project.join(dir);
+            fs::create_dir_all(&deps).unwrap();
+            fs::write(deps.join("f.bin"), vec![0u8; size]).unwrap();
+        }
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+
+        let scanner = Scanner::new();
+        let cancel = CancelToken::default();
+        let prepared = scanner.prepare_project(&project, &TargetCache::new());
+        assert!(prepared.cached.is_none());
+
+        let (info, entry, key) = scanner.analyze_miss(&project, &cancel);
+        assert_eq!(info.target_size, 150);
+        assert_eq!(info.target_breakdowns.len(), 2);
+
+        let mut cache = TargetCache::new();
+        cache.insert(key, entry);
+        let prepared = scanner.prepare_project(&project, &cache);
+        let hit = prepared.cached.expect("多 target 项目指纹未变时应命中缓存");
+        assert_eq!(hit.target_size, 150);
+        assert_eq!(hit.target_breakdowns.len(), 2);
+
         let _ = fs::remove_dir_all(&root);
     }
 

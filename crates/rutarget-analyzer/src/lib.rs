@@ -36,6 +36,7 @@ pub fn cache_entry_from(info: &ProjectInfo, fingerprint: i64) -> TargetCacheEntr
                 .unwrap_or(0)
         }),
         breakdown: info.breakdown.clone(),
+        target_breakdowns: info.target_breakdowns.clone(),
     }
 }
 
@@ -53,7 +54,9 @@ pub fn project_info_from_cache(
         target_dirs,
         target_size: entry.size,
         breakdown: entry.breakdown.clone(),
-        target_breakdowns: Vec::new(), // cache does not store per-target breakdowns yet
+        // 旧缓存没有分目录明细时为空，详情面板会退化为只显示合并分解；
+        // 下次深度统计后会自动补全。
+        target_breakdowns: entry.target_breakdowns.clone(),
         last_build: entry
             .last_build
             .map(|secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)),

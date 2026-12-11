@@ -931,11 +931,12 @@ impl RutargetApp {
             app.sort_rows();
             app.refresh_history(cx);
         }
-        // 恢复上次扫描根目录，直接开始扫描；有缓存时提示先显示的是上次结果
+        // 有历史结果时启动只做「快速预览」：先显示上次结果并检查 target 是否变化，
+        // 不自动重扫过期的大 target，避免一打开就卡在 100 GB+ 项目上。
         if !app.roots.is_empty() {
-            app.start_scan(cx);
+            app.start_scan_mode(cx, !has_cached);
             if has_cached {
-                app.status = "正在扫描（先显示上次扫描结果）…".into();
+                app.status = "正在检查 target 变化（先显示上次扫描结果）…".into();
                 cx.notify();
             }
         }
@@ -1271,7 +1272,17 @@ impl RutargetApp {
         }
     }
 
+    /// 启动扫描（深度统计缓存未命中的项目）
     fn start_scan(&mut self, cx: &mut Context<Self>) {
+        self.start_scan_mode(cx, true);
+    }
+
+    /// 启动扫描。
+    ///
+    /// `deep = false` 时只做阶段 1（发现项目 + 复用缓存），过期项目保持上次值并
+    /// 标记「未刷新」，等用户主动点「扫描」再深度统计。启动时用这个模式，
+    /// 避免每次打开都重扫所有近期构建过的大 target。
+    fn start_scan_mode(&mut self, cx: &mut Context<Self>, deep: bool) {
         if self.scanning {
             // 扫描中新增根目录：记下，等本轮结束后补扫
             self.scan_pending = true;
@@ -1379,6 +1390,13 @@ impl RutargetApp {
         }));
 
         let cache = self.target_cache.clone();
+        // 已知大小（上次结果/历史快照）：阶段 2 先扫小项目，让列表尽快出现「最新」，
+        // 超大 target 放最后，避免一启动就卡在 100 GB+ 的项目上。
+        let previous_sizes: std::collections::HashMap<String, u64> = self
+            .rows
+            .iter()
+            .map(|r| (project_key(&r.info.path), r.info.target_size))
+            .collect();
         let scan_depth = self.scan_depth;
         let discovered_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
         self.scan_discovered_sink = Some(discovered_sink.clone());
@@ -1426,11 +1444,19 @@ impl RutargetApp {
                 .iter()
                 .filter(|p| p.cached.is_some() && !p.no_target)
                 .count();
-            let missed_dirs: Vec<PathBuf> = prepared
+            let mut missed_dirs: Vec<PathBuf> = prepared
                 .iter()
                 .filter(|p| p.cached.is_none())
                 .map(|p| p.dir.clone())
                 .collect();
+            // 小项目优先：先完成的可立即标记「最新」，大 target 放最后。
+            // 未知大小（新项目）按 0 处理，优先统计。
+            missed_dirs.sort_by_key(|dir| {
+                previous_sizes
+                    .get(&project_key(dir))
+                    .copied()
+                    .unwrap_or(0)
+            });
             let missed_n = missed_dirs.len();
             {
                 let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -1511,11 +1537,37 @@ impl RutargetApp {
             })
             .ok();
 
+            // 预览模式：过期项目保持「未刷新」，不自动进入耗时的阶段 2。
+            // 用户点「扫描」（或首次没有历史数据）时才会深度统计。
+            if !deep && missed_n > 0 {
+                this.update(cx, |this, cx| {
+                    if generation != this.scan_generation {
+                        return;
+                    }
+                    this.scanning = false;
+                    this.scan_pending = false;
+                    if let Some(progress) = &this.scan_progress
+                        && let Ok(mut p) = progress.lock()
+                    {
+                        p.phase = ScanPhase::Idle;
+                        p.current = None;
+                    }
+                    this.status = format!(
+                        "已显示上次结果：{missed_n} 个项目 target 有变化（未刷新），点击「扫描」更新"
+                    )
+                    .into();
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+
             // ===== 阶段 2：只对缓存未命中的项目做深度统计，逐批上报进度 =====
-            // 逐个统计：单个超大 target 不会拖住整批，完成一个就刷新一个并落盘缓存。
-            // 批大小保持 1——冷盘上大 target 首次遍历可能耗时数十秒，若多项目并行，
-            // 进度要等整批完成才更新、且「当前项目」只显示首个，用户会误以为卡死。
-            let batch_size = 1usize;
+            // 按大小升序（上面已排序），小项目先完成；每批 2 个并发，
+            // 在 6~12 核机器上能明显缩短总耗时，同时避免一次压满磁盘。
+            // 单个项目内部已有 4 个遍历线程，批大小保持 2 而不更高，
+            // 防止多项目 × 多线程把 HDD/Defender 拖成负优化。
+            let batch_size = 2usize;
             let mut updated_cache = cache;
             let mut done_count = 0usize;
             let mut batches_since_save = 0usize;
@@ -1537,10 +1589,12 @@ impl RutargetApp {
                 }
                 {
                     let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-                    p.current = chunk
-                        .first()
-                        .and_then(|d| d.file_name())
-                        .map(|n| n.to_string_lossy().into_owned());
+                    let names: Vec<String> = chunk
+                        .iter()
+                        .filter_map(|d| d.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .collect();
+                    p.current = (!names.is_empty()).then(|| names.join("、"));
                 }
                 let batch_cancel = cancel.clone();
                 let cleaning_for_batch = cleaning_keys.clone();

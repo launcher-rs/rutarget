@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::TargetBreakdown;
+use crate::{TargetBreakdown, TargetDirBreakdown};
 
 /// 扫描所处的阶段
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,6 +36,10 @@ pub struct TargetCacheEntry {
     pub last_build: Option<i64>,
     /// 上次统计的空间分解（JSON 往返后保留完整明细）
     pub breakdown: Option<TargetBreakdown>,
+    /// 各 target 目录的分项统计（多 target 项目用于分目录展示）。
+    /// 旧版本缓存没有该字段，反序列化后为空，但总量/合并分解仍可复用。
+    #[serde(default)]
+    pub target_breakdowns: Vec<TargetDirBreakdown>,
 }
 
 /// 全部项目的体积缓存：`project_key -> 条目`
