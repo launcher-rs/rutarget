@@ -110,7 +110,7 @@ cargo test --workspace
 - **ci.yml**：push 到 `main`、PR 或手动触发时，在 Linux 上跑格式检查、`cargo clippy --workspace --all-targets -- -D warnings` 和全量单元测试。
 - **release.yml**：推 `v*` 标签发布正式版本，或手动触发滚动 `latest` 构建。三平台（Windows / Linux / macOS）各产出一个解压即用的压缩包， Windows 为主力验证平台。应用内「检查更新」正是从这些 Release 资产按平台拉取更新包。
 
-发布正式版本时，先同步更新工作区版本号（含 `Cargo.lock`）再打 `v<版本号>` 标签；工作流会校验标签与 `Cargo.toml` 版本一致，避免发出版本号对不上的包。
+发布正式版本时，先同步更新工作区版本号（含 `Cargo.lock`）再打 `v<版本号>` 标签；工作流会校验标签与 `Cargo.toml` 版本一致，避免发出版本号对不上的包。各版本的变更记录见 [`CHANGELOG.md`](./CHANGELOG.md)。
 
 ## 许可证
 

@@ -33,7 +33,8 @@
 | 进程 | 来源 | 处理方式 |
 | --- | --- | --- |
 | `MsMpEng.exe` | Microsoft Defender | 加排除项（见第 3 节） |
-| `SearchIndexer.exe` | Windows Search 索引 | 收窄索引范围或排除工程目录（见第 5 节） |
+| `SearchIndexer.exe` | Windows Search 索引 | 先确认 target 在不在索引范围，再排除（见第 5 节） |
+| `Everything.exe` | Everything 文件搜索索引 | 在“选项 → 排除”里加筛选器（见第 6 节） |
 | 第三方杀软进程 | 火绒 / 360 / 管家等 | 在软件内加信任区（见第 4 节） |
 | `SysMain` | 预加载服务 | SSD 上收益很小，可改延迟启动或禁用 |
 | 云盘客户端 | OneDrive / 网盘同步 | 构建/清理期间暂停同步 |
@@ -107,16 +108,83 @@ Remove-MpPreference -ExclusionPath "E:\code\rgpui_code\rutarget\target"
 
 ---
 
-## 5. Windows Search 索引
+## 5. Windows Search 索引：先确认，再排除
 
-工程目录文件多、变动频繁，索引服务会持续读盘。可以：
+和杀软不同，索引服务只影响“搜索速度”，不涉及安全风险，改起来更自由。但**先确认 `target` 是否真的在索引范围内**——不在范围内时，加排除规则没有任何收益。
 
-- **收窄范围（推荐）**：`设置 → 隐私和安全 → 搜索 Windows → 高级索引选项`，把工程目录从索引位置里移除，或改用“经典”模式只索引桌面/文档。
-- **临时验证**：`net stop WSearch` 看磁盘占用是否立刻下降；确认是它再决定是否永久禁用（`services.msc → Windows Search → 禁用`）。代价是文件搜索变慢。
+### 5.1 先看 target 在不在索引范围
+
+- 打开索引选项：`Win + R` 输入 `control.exe srchadmin.dll` 回车；也可从 `设置 → 隐私和安全 → 搜索 Windows → 高级索引选项` 进入。
+- 点 **修改**，展开磁盘目录树，看 `target` 所在的父目录是否被勾选：
+  - 未勾选，或父目录压根不在列表里 → **target 根本没被索引，无需任何改动**。
+  - 已勾选（常见于“增强”模式索引整块磁盘）→ 才需要下面的排除步骤。
+- 看真实读盘：`resmon → 磁盘`，检查 `SearchIndexer.exe` 是否排在前列、磁盘活动明细是否指向 `target`。
+
+> **rutarget 本机的实测结论**：索引规则里“纳入索引”的只有 `C:\Users\`、`E:\desktop\`、`E:\download\`、开始菜单等 6 条；`E:\code`（rutarget/rgpui 的项目根）不在任何规则里，`E:\desktop\` 下的项目也早已逐项目排除。索引进程读盘采样为 0 KB/s、磁盘队列为 0。**所以对本机而言，再给 target 加 Windows Search 排除项没有提升，这一步应跳过。** 之前磁盘延迟的下降来自关闭第三方杀软，与索引无关。
+
+### 5.2 图形界面排除（推荐）
+
+两种方式任选其一：
+
+1. **整文件夹排除（最简单）**：`设置 → 隐私和安全 → 搜索 Windows → 从搜索中排除的文件夹 → 添加`，选中 `target` 目录。
+2. **精细控制**：在索引选项里点 **修改**，展开目录树，**取消勾选** `target` 所在的文件夹，确定。
+
+补充：同一页面的“查找我的文件”有 **经典 / 增强** 两种模式——经典只索引库、桌面、邮件，增强索引整块磁盘。若不需要全盘搜索，切回经典能一次性避开所有工程目录（切换后会触发一轮重建，短时间内搜索不全属正常）。
+
+### 5.3 命令行临时验证 / 服务开关
+
+```powershell
+# 查看服务状态（只读）
+Get-Service WSearch
+
+# 临时停止，观察磁盘占用是否立刻下降（需管理员）
+net stop WSearch
+
+# 恢复（需管理员）
+net start WSearch
+```
+
+只有确认“停掉后明显变快”才考虑长期处理；即便如此，也优先用 5.2 的排除方式，而不是永久禁用服务——后者会让全盘文件搜索整体变慢。永久禁用入口：`services.msc → Windows Search → 启动类型改为“禁用”`。
+
+### 5.4 参考资料
+
+- [Windows 搜索性能疑难解答（Microsoft 支持）](https://support.microsoft.com/zh-cn/help/4558579/troubleshoot-windows-search-performance)
+- [在 Windows 中搜索索引（Microsoft 支持）](https://support.microsoft.com/zh-cn/Windows/experience/performance-optimization/search-indexing-in-windows)
 
 ---
 
-## 6. 安全边界：为什么程序不该“静默代劳”
+## 6. Everything 索引排除
+
+Everything（voidtools）是第三方文件搜索工具，自己维护一份 NTFS 索引，与 Windows Search、杀毒软件互不相关。目录里文件爆炸式增长时（刚构建完、`target` 下有上万个文件），Everything 的索引更新同样会带来磁盘活动——用 `resmon` 看 `Everything.exe` 是否在读盘即可判断。
+
+### 6.1 永久排除（推荐）
+
+`工具 → 选项 → 排除（Exclude）`，右侧有两个按钮：
+
+- **添加文件夹...**：选具体的 `target` 目录，逐个添加。
+- **添加筛选器...**：填通配符，一次排除所有匹配目录。要排除任意位置的 `target` 就填 `*\target`；只排除某个项目下的，填 `E:\code\rgpui_code\*\target`。
+
+选中列表里的条目点 **移除** 即可撤销。改动排除列表会触发一次索引重建，目录多时可能较慢，属正常现象。
+
+> rutarget 本机已经配置了 `*\target` 这条筛选器，Everything 侧无需再动。
+
+### 6.2 临时排除（不改配置）
+
+只在当前搜索里排除，不影响索引，随时可改：
+
+```
+!*\target\
+```
+
+`!` 表示“不含”，后面不要加空格。想长期生效还是用 6.1 的排除列表。
+
+### 6.3 参考资料
+
+- [Everything 选项 - 排除（voidtools 官方中文文档）](https://www.voidtools.com/zh-cn/support/everything/options/)
+
+---
+
+## 7. 安全边界：为什么程序不该“静默代劳”
 
 这是本文最重要的部分。
 
@@ -143,33 +211,34 @@ Set-MpPreference -ExclusionExtension ".sec"
 
 ---
 
-## 7. 实现方案对比
+## 8. 实现方案对比
 
 | 方案 | 做法 | 优点 | 缺点 | 结论 |
 | --- | --- | --- | --- | --- |
 | A. 只读检测 + 引导 | 只读检测 Defender 状态与现有排除项，提供一键复制命令、打开安全中心设置页、第三方指引 | 最安全，不触碰安全配置，不会引入误报特征 | 用户需手动执行几步 | **推荐** |
 | B. 半自动脚本 | 生成带确认提示的 `.ps1`，用户以管理员身份手动运行 | 比纯引导少一步 | 脚本落盘、仍需用户运行，且文件本身可能被查杀 | 备选 |
-| C. 全自动提权 | 点击后程序直接弹 UAC 调用 `Add-MpPreference` | 体验最顺 | 正是恶意软件典型行为，易触发误报；第三方杀软无法覆盖；违背第 6 节原则 | 不采用 |
+| C. 全自动提权 | 点击后程序直接弹 UAC 调用 `Add-MpPreference` | 体验最顺 | 正是恶意软件典型行为，易触发误报；第三方杀软无法覆盖；违背第 7 节原则 | 不采用 |
 
 当前 rutarget **仅实现方案 A 的文档与引导部分**，具体的功能实现（检测、复制命令、打开设置页）后续按需要做。
 
 ---
 
-## 8. 给 rutarget 用户的实操建议
+## 9. 给 rutarget 用户的实操建议
 
 如果扫描/清理 `target` 目录很慢，按此顺序处理：
 
-1. 用 `resmon` 确认是不是 Defender 或索引在扫盘。
-2. 如果是 Defender：在安全中心把工程的 `target` 目录（或工作区根目录）加入排除项；或复制本文命令在管理员 PowerShell 执行。
-3. 如果是索引：把 `E:\code` 移出 Windows Search 索引范围。
-4. 如果装了第三方杀软：先确认谁在管实时防护（看 `AMRunningMode`），再去对应软件的信任区添加目录。
-5. 处理完再用 rutarget 清理一次，对比速度。
+1. 用 `resmon` 确认是不是 Defender、第三方杀软或索引在扫盘——**先定位，再动手**（第 2 节）。
+2. 如果是 Defender：在安全中心把工程的 `target` 目录（或工作区根目录）加入排除项；或复制本文命令在管理员 PowerShell 执行（第 3 节）。
+3. 如果装了第三方杀软（如火绒）：先确认谁在管实时防护（看 `AMRunningMode`），再去对应软件的信任区添加目录（第 4 节）。
+4. 如果是 Windows Search：先在索引选项里确认 `target` 到底在不在索引范围（第 5.1 节），在范围内才排除，否则跳过，别做无效优化。
+5. 如果是 Everything：在 `工具 → 选项 → 排除` 里加 `*\target` 筛选器（第 6 节）。
+6. 处理完再用 rutarget 清理一次，对比速度。
 
 > 加排除项 = 该目录不再被实时扫描。请只对可信的构建产物目录这样做，不要对整个磁盘或用户目录开白名单。
 
 ---
 
-## 9. 参考资料
+## 10. 参考资料
 
 - Microsoft Learn：[配置 Microsoft Defender 防病毒排除项](https://learn.microsoft.com/zh-cn/defender-endpoint/microsoft-defender-antivirus-exclusions-configure)
 - Microsoft Learn：[Defender PowerShell cmdlet（Add/Get/Remove-MpPreference）](https://learn.microsoft.com/zh-tw/powershell/module/defender/)

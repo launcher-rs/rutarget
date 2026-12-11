@@ -2707,7 +2707,7 @@ impl RutargetApp {
                         .child(
                             // 点击"正在统计…"展开 Popover，查看阶段/进度/当前项目/耗时
                             Popover::new("scan-progress-detail")
-                                .anchor(Anchor::BottomLeft)
+                                .anchor(Anchor::TopLeft)
                                 .trigger(
                                     Button::new("scan-progress-trigger")
                                         .ghost()
@@ -2751,8 +2751,8 @@ impl RutargetApp {
                     .label("清理选中")
                     .icon(IconName::Delete)
                     .disabled(selected_count == 0)
-                    .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                        let mut menu = menu.max_w(px(260.));
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu;
                         for (label, level, danger) in [
                             ("清理 incremental", CleanLevel::Incremental, false),
                             ("清理 debug", CleanLevel::Debug, false),
@@ -3870,10 +3870,10 @@ impl RutargetApp {
             .small()
             .label("扫描目录")
             .icon(IconName::FolderClosed)
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+            .dropdown_menu({
                 let this = this.clone();
                 move |menu, window, cx| {
-                    let mut menu = menu.max_w(px(360.)).item(
+                    let mut menu = menu.item(
                         PopupMenuItem::new("选择文件夹…")
                             .icon(IconName::FolderOpen)
                             .on_click({
@@ -3894,11 +3894,11 @@ impl RutargetApp {
                     let this_sub = this.clone();
                     menu = menu.submenu_with_icon(
                         Some(IconName::Folder.into()),
-                        "已保存目录（点击切换参与扫描）",
+                        "已保存目录",
                         window,
                         cx,
                         move |menu, _window, _cx| {
-                            let mut menu = menu.max_w(px(420.));
+                            let mut menu = menu;
                             if known_sub.is_empty() {
                                 return menu
                                     .item(PopupMenuItem::new("（暂无目录）").disabled(true));
@@ -3906,13 +3906,11 @@ impl RutargetApp {
                             for path in &known_sub {
                                 let checked = roots_sub.contains(path);
                                 let missing = !path.is_dir();
+                                let short = shorten_path_tail(&path.to_string_lossy(), 48);
                                 let label = if missing {
-                                    SharedString::from(format!(
-                                        "{}  [失效]",
-                                        path.to_string_lossy()
-                                    ))
+                                    SharedString::from(format!("{short}  [失效]"))
                                 } else {
-                                    SharedString::from(path.to_string_lossy().into_owned())
+                                    SharedString::from(short)
                                 };
                                 let path = path.clone();
                                 let this = this_sub.clone();
@@ -3940,7 +3938,7 @@ impl RutargetApp {
                         window,
                         cx,
                         move |menu, _window, _cx| {
-                            let mut menu = menu.max_w(px(420.));
+                            let mut menu = menu;
                             if known_for_remove.is_empty() {
                                 return menu
                                     .item(PopupMenuItem::new("（暂无目录）").disabled(true));
@@ -3973,11 +3971,11 @@ impl RutargetApp {
                     let depth_this = this.clone();
                     menu = menu.submenu_with_icon(
                         Some(IconName::FolderClosed.into()),
-                        format!("扫描深度（当前 {scan_depth} 层）"),
+                        "扫描深度",
                         window,
                         cx,
                         move |menu, _, _| {
-                            let mut menu = menu.max_w(px(320.));
+                            let mut menu = menu;
                             for (label, d) in [
                                 ("1 层 · 仅直接子项（最快）", 1usize),
                                 ("2 层", 2),
@@ -4051,7 +4049,7 @@ impl RutargetApp {
             .small()
             .label("视图")
             .icon(IconName::Eye)
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+            .dropdown_menu({
                 let this = this.clone();
                 move |menu, window, cx| {
                     let sub_this = this.clone();
@@ -4061,7 +4059,7 @@ impl RutargetApp {
                         window,
                         cx,
                         move |menu, _, _| {
-                            let mut menu = menu.max_w(px(280.));
+                            let mut menu = menu;
                             menu = menu.item(
                                 PopupMenuItem::new("项目名称（必选）")
                                     .checked(true)
@@ -4091,7 +4089,7 @@ impl RutargetApp {
                         window,
                         cx,
                         move |menu, _, _| {
-                            let mut menu = menu.max_w(px(240.));
+                            let mut menu = menu;
                             for (label, mode) in [
                                 ("按大小（大到小）", SortMode::Size),
                                 ("按名称（A→Z）", SortMode::Name),
@@ -4131,7 +4129,7 @@ impl RutargetApp {
             .small()
             .label("帮助")
             .icon(IconName::Info)
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+            .dropdown_menu({
                 let this = this.clone();
                 move |menu, window, cx| {
                     let check_update_this = this.clone();
