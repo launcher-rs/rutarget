@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-12-11
+
+补丁版本：修复 Windows GUI 调用 `cargo clean` 弹出控制台窗口，并让 Windows 安装包同时提供命令行入口。
+
+### 新增
+
+- **安装包包含 CLI**：release 打包现在同时产出图形界面 `rutarget.exe` 与命令行 `rutarget-cli.exe`，兑现 README 的 GUI + CLI 双入口承诺。
+
+### 修复
+
+- **cargo clean 弹出控制台窗口**：Windows GUI 调用官方 `cargo clean` 时不再临时弹出黑色命令框，通过 `CREATE_NO_WINDOW` 标志抑制。
+
+[0.2.1]: https://github.com/launcher-rs/rutarget/releases/tag/v0.2.1
+
 ## [0.2.0] - 2026-12-11
 
 自 0.1.0 以来的首个小版本，带来应用内升级、内置文档、清理模式与安全性的多项改进。

@@ -1,4 +1,4 @@
-# 发布工作流（只编译 Windows）：
+# 发布工作流（只编译 Windows，同时产出 GUI 与 CLI）：
 #   推 `v*` 标签 → 正式版本归档：release 名与 git tag 都是该版本号，不碰 latest。
 #   手动 workflow_dispatch → 滚动 `latest`：删旧建新。
 # 发布说明取自 CHANGELOG.md 中当前版本对应的段落，避免 release notes 与变更记录脱节。
@@ -78,7 +78,7 @@ jobs:
             else
               printf '变更记录见仓库 CHANGELOG.md。\n'
             fi
-            printf '\nWindows 安装包：rutarget-windows-x86_64.zip，解压即用。\n'
+            printf '\nWindows 安装包：rutarget-windows-x86_64.zip，解压即用（含图形界面 rutarget.exe 与命令行 rutarget-cli.exe）。\n'
             printf '\n应用内「检查更新」会从本 Release 下载对应资产。\n'
           } > release-notes.md
           echo '--- 生成发布说明 ---'
@@ -116,16 +116,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: 编译
+      - name: 编译（GUI + CLI）
         shell: pwsh
-        run: cargo build -p rutarget --release
+        run: cargo build -p rutarget -p rutarget-cli --release
 
       - name: 打包
         shell: pwsh
         run: |
           $stage = 'stage'
           New-Item -ItemType Directory -Force -Path 'dist', $stage | Out-Null
-          Copy-Item -Path "target/release/rutarget.exe", 'README.md', 'LICENSE', 'CHANGELOG.md' -Destination $stage/
+          Copy-Item -Path "target/release/rutarget.exe", "target/release/rutarget-cli.exe", 'README.md', 'LICENSE', 'CHANGELOG.md' -Destination $stage/
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/rutarget-windows-x86_64.zip"
 
       - name: 发布附件

@@ -179,14 +179,22 @@ fn clean_with_cargo_all(
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut failures = Vec::new();
     for target in &targets {
-        let output = std::process::Command::new(&cargo)
-            .arg("clean")
+        let mut cmd = std::process::Command::new(&cargo);
+        cmd.arg("clean")
             .arg("--manifest-path")
             .arg(&manifest)
             .arg("--target-dir")
             .arg(target)
-            .arg("--quiet")
-            .output();
+            .arg("--quiet");
+        // Windows GUI 程序没有控制台，启动 cargo 这类控制台子进程时系统会临时弹出
+        // 一个黑框；CREATE_NO_WINDOW 抑制它，避免清理时窗口闪烁。仅 Windows 生效。
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd.output();
         match output {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
