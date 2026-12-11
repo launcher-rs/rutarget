@@ -29,6 +29,13 @@ use rutarget_scanner::Scanner;
 /// 详情面板展示的历史条数上限
 const HISTORY_LIMIT: usize = 6;
 
+/// 项目显示名（取目录名，取不到时用完整路径）
+fn project_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// 拆分根目录文本（支持 `;`、`；`、换行分隔，去重）
 fn split_roots(text: &str) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
@@ -604,6 +611,8 @@ enum DataState {
     NoTarget,
     /// 正在清理该项目 target
     Cleaning,
+    /// 已勾选批量清理，排队等待前一个项目完成
+    Queued,
     /// 清理完成（等待/已完成重新统计）
     Cleaned,
 }
@@ -623,6 +632,7 @@ impl DataState {
             Self::Pending => "待统计",
             Self::NoTarget => "未构建",
             Self::Cleaning => "清理中…",
+            Self::Queued => "等待清理",
             Self::Cleaned => "已清理",
         }
     }
@@ -641,8 +651,26 @@ impl DataState {
             Self::Pending => "没有历史数据，等待首次统计",
             Self::NoTarget => "项目下没有 target 目录（尚未构建），0 B 属正常",
             Self::Cleaning => "正在清理该项目的 target 目录",
+            Self::Queued => "已加入清理队列，等前面的项目清理完成",
             Self::Cleaned => "清理已完成，已重新统计该项目",
         }
+    }
+
+    /// 清理相关的状态会抢占「统计中」的显示：一行同时被扫描和清理时，
+    /// 以清理为准，否则会出现「图标是清理、文字却是统计中」的自相矛盾。
+    fn is_cleaning(self) -> bool {
+        matches!(self, Self::Cleaning | Self::Queued | Self::Cleaned)
+    }
+
+    /// 状态列最终显示的文案（文字, 悬停提示）。
+    ///
+    /// `live` 表示该行正在实时统计（大小在增长）。清理状态优先于实时统计，
+    /// 两者同时成立时按清理显示，保证图标与文字一致。
+    fn display(self, scanning: bool, live: bool) -> (&'static str, &'static str) {
+        if live && !self.is_cleaning() {
+            return ("统计中", "正在遍历 target 目录，右侧大小实时增长");
+        }
+        (self.label(scanning), self.hint(scanning))
     }
 
     fn color(self) -> rgpui::Hsla {
@@ -653,6 +681,7 @@ impl DataState {
             Self::Pending => hsla(0., 0., 0.55, 1.),
             Self::NoTarget => hsla(0., 0., 0.60, 1.),
             Self::Cleaning => hsla(28. / 360., 0.90, 0.48, 1.),
+            Self::Queued => hsla(28. / 360., 0.55, 0.50, 1.),
             Self::Cleaned => hsla(142. / 360., 0.65, 0.40, 1.),
         }
     }
@@ -731,7 +760,8 @@ pub struct RutargetApp {
     scan_cleaning_keys: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// 体积缓存：浅层指纹未变的项目直接复用上次统计
     target_cache: TargetCache,
-    /// 清理任务
+    /// 清理任务（只保留最新一个，仅用于生命周期；不要用 drop 取消——
+    /// 取消会跳过收尾逻辑，导致清理标记残留、行一直停在「清理中」）
     clean_task: Option<Task<()>>,
     /// 设置持久化任务（持有防 drop 取消）
     settings_task: Option<Task<()>>,
@@ -1354,11 +1384,19 @@ impl RutargetApp {
                             if let Some(progress) = &progress
                                 && let Ok(g) = progress.lock()
                             {
+                                // 扫描与清理可以同时进行：有清理任务时把清理提示放到前面，
+                                // 不要每 120ms 用扫描进度把「正在清理…」覆盖掉。
+                                let cleaning_n =
+                                    this.scan_cleaning_keys.lock().map(|g| g.len()).unwrap_or(0);
                                 match g.phase {
                                     ScanPhase::Discovering => {
-                                        this.status =
-                                            format!("正在发现项目… 已发现 {} 个", g.discovered)
-                                                .into();
+                                        let text =
+                                            format!("正在发现项目… 已发现 {} 个", g.discovered);
+                                        this.status = if cleaning_n > 0 {
+                                            format!("正在清理 {cleaning_n} 个项目… · {text}").into()
+                                        } else {
+                                            text.into()
+                                        };
                                     }
                                     ScanPhase::Analyzing => {
                                         let total = g.pending;
@@ -1366,26 +1404,34 @@ impl RutargetApp {
                                         let name = g.current.as_deref().unwrap_or("");
                                         let live =
                                             g.live_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                                        if name.is_empty() {
-                                            this.status =
-                                                format!("正在统计 target 大小… {}/{}", done, total)
-                                                    .into();
+                                        let scan_text = if name.is_empty() {
+                                            format!("正在统计 target 大小… {}/{}", done, total)
                                         } else {
-                                            this.status = format!(
+                                            format!(
                                                 "正在统计 target 大小… {}/{} ({name} · 已扫描 {})",
                                                 done,
                                                 total,
                                                 format_size(live)
                                             )
-                                            .into();
-                                        }
+                                        };
+                                        // 扫描与清理可以同时进行：有清理任务时把清理提示放到前面，
+                                        // 不要每 120ms 用扫描进度把「正在清理…」覆盖掉。
+                                        this.status = if cleaning_n > 0 {
+                                            format!("正在清理 {cleaning_n} 个项目… · {scan_text}")
+                                                .into()
+                                        } else {
+                                            scan_text.into()
+                                        };
                                         // 把实时大小写到当前项目行，数字持续增长即可
                                         // 让用户确认没有卡住；扫描完成后由准确结果覆盖。
+                                        // 该行已被用户拉去清理时不再写入：清理会删掉目录，
+                                        // 实时增长的数字和「清理中」状态会互相打架。
                                         if let Some(key) = &g.current_key
                                             && let Some(row) = this
                                                 .rows
                                                 .iter_mut()
                                                 .find(|r| project_key(&r.info.path) == *key)
+                                            && !row.source.is_cleaning()
                                         {
                                             row.live_size = Some(live);
                                         }
@@ -1884,6 +1930,7 @@ impl RutargetApp {
             {
                 row.info = info.clone();
                 row.source = DataState::Scanned;
+                row.live_size = None;
             }
             updated.push(info);
         }
@@ -1909,10 +1956,17 @@ impl RutargetApp {
             .find(|r| project_key(&r.info.path) == key)
         {
             row.source = DataState::Cleaning;
+            // 丢掉扫描残留的实时值，否则状态列会同时显示「清理中」和「统计中」
+            row.live_size = None;
         }
         self.status = format!("正在清理 {name} 的{} ...", level.label()).into();
         cx.notify();
         let cleaning_keys = self.scan_cleaning_keys.clone();
+        // 上一个清理任务不要 drop（drop 会取消它）：取消会跳过收尾逻辑，
+        // 清理标记残留、行会永远停在「清理中」。
+        if let Some(prev) = self.clean_task.take() {
+            prev.detach();
+        }
         self.clean_task = Some(cx.spawn(async move |this, cx| {
             let (result, infos) = cx
                 .background_spawn(async move {
@@ -1959,7 +2013,11 @@ impl RutargetApp {
         }));
     }
 
-    /// 批量清理勾选项目；完成后重算这些项目。扫描中也可清理：扫描会跳过正在清理的项目，避免竞争。
+    /// 批量清理勾选项目：按列表顺序逐个清理，状态依次为「等待清理 → 清理中 → 已清理」。
+    ///
+    /// 逐个做而不是一次性并发删：一是让用户看到明确的进度（第 n/N 个、当前项目名、
+    /// 已释放空间），二是避免多个超大 target 同时删把磁盘压满。扫描中也可清理，
+    /// 扫描会跳过正在清理/排队的项目，避免竞争。
     fn start_clean_selected(&mut self, level: CleanLevel, cx: &mut Context<Self>) {
         let targets: Vec<PathBuf> = self
             .rows
@@ -1978,53 +2036,126 @@ impl RutargetApp {
                 g.insert(k.clone());
             }
         }
-        for row in &mut self.rows {
-            if keys.contains(&project_key(&row.info.path)) {
-                row.source = DataState::Cleaning;
+        // 第一个项目立即「清理中」，其余保持「等待清理」，让队列一目了然
+        for (ix, key) in keys.iter().enumerate() {
+            for row in &mut self.rows {
+                if project_key(&row.info.path) == *key {
+                    row.source = if ix == 0 {
+                        DataState::Cleaning
+                    } else {
+                        DataState::Queued
+                    };
+                    // 清掉扫描残留的实时值，避免与清理状态并存
+                    row.live_size = None;
+                }
             }
         }
-        self.status = format!("正在清理 {} 个项目的{} ...", targets.len(), level.label()).into();
+        self.status = format!(
+            "正在清理 1/{}：{}（{}）…",
+            targets.len(),
+            project_name(&targets[0]),
+            level.label()
+        )
+        .into();
         cx.notify();
         let cleaning_keys = self.scan_cleaning_keys.clone();
+        // 上一个清理任务不要 drop（drop 会取消它）：取消会跳过收尾逻辑，
+        // 清理标记残留、行会永远停在「清理中」。
+        if let Some(prev) = self.clean_task.take() {
+            prev.detach();
+        }
+        let total = targets.len();
         self.clean_task = Some(cx.spawn(async move |this, cx| {
-            let (freed, failures, infos) = cx
-                .background_spawn(async move {
-                    let mut freed = 0u64;
-                    let mut failures = Vec::new();
-                    for path in &targets {
-                        match clean_detailed(path, level) {
-                            Ok(outcome) => {
-                                freed += outcome.freed;
-                                failures.extend(outcome.failures);
-                            }
-                            Err(err) => {
-                                failures.push(rutarget_cleaner::CleanFailure {
-                                    path: path.clone(),
-                                    kind: rutarget_cleaner::FailureKind::Other,
-                                    message: err.to_string(),
-                                });
+            let mut freed_total = 0u64;
+            let mut failures: Vec<rutarget_cleaner::CleanFailure> = Vec::new();
+            let mut done = 0usize;
+            for (ix, path) in targets.iter().enumerate() {
+                let key = keys[ix].clone();
+                let name = project_name(path);
+                // 进入本项：标记「清理中」，状态栏显示第几个以及当前项目
+                {
+                    let key = key.clone();
+                    let name = name.clone();
+                    this.update(cx, |this, cx| {
+                        for row in &mut this.rows {
+                            if project_key(&row.info.path) == key {
+                                row.source = DataState::Cleaning;
                             }
                         }
-                    }
-                    let infos = Scanner::new().scan_projects(&targets);
-                    (freed, failures, infos)
-                })
-                .await;
-            if let Ok(mut g) = cleaning_keys.lock() {
-                for k in &keys {
-                    g.remove(k);
+                        this.status = format!(
+                            "正在清理 {}/{}：{}（{}）· 已释放 {}",
+                            ix + 1,
+                            total,
+                            name,
+                            level.label(),
+                            format_size(freed_total)
+                        )
+                        .into();
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                let clean_path = path.clone();
+                let scan_path = path.clone();
+                let (result, infos) = cx
+                    .background_spawn(async move {
+                        let result = clean_detailed(&clean_path, level);
+                        let infos = Scanner::new().scan_projects(std::slice::from_ref(&scan_path));
+                        (result, infos)
+                    })
+                    .await;
+                let (freed, failure_list, failed) = match &result {
+                    Ok(outcome) => (outcome.freed, outcome.failures.clone(), None),
+                    Err(err) => (0, Vec::new(), Some(err.to_string())),
+                };
+                if let Ok(mut g) = cleaning_keys.lock() {
+                    g.remove(&key);
+                }
+                freed_total += freed;
+                failures.extend(failure_list);
+                done = ix + 1;
+                {
+                    let key = key.clone();
+                    let name = name.clone();
+                    let failed = failed.clone();
+                    this.update(cx, |this, cx| {
+                        // 重新统计该项目的体积（清理后通常为 0）
+                        this.apply_infos(infos, cx);
+                        if let Some(row) = this
+                            .rows
+                            .iter_mut()
+                            .find(|r| project_key(&r.info.path) == key)
+                        {
+                            row.source = if failed.is_some() {
+                                DataState::Scanned
+                            } else {
+                                DataState::Cleaned
+                            };
+                            row.live_size = None;
+                        }
+                        let mut text = format!(
+                            "已清理 {done}/{total}：{name} · 释放 {}（累计 {}）",
+                            format_size(freed),
+                            format_size(freed_total)
+                        );
+                        if let Some(err) = &failed {
+                            text.push_str(&format!(" ⚠ 清理失败：{err}"));
+                        }
+                        this.status = text.into();
+                        cx.notify();
+                    })
+                    .ok();
                 }
             }
+            // 收尾：汇总本次释放量与失败诊断
             this.update(cx, |this, cx| {
-                let mut text = format!("已释放 {}（{}）", format_size(freed), level.label());
+                let mut text = format!(
+                    "清理完成 {done}/{total} 个项目 · 共释放 {}（{}）",
+                    format_size(freed_total),
+                    level.label()
+                );
                 text.push_str(&format_clean_failures(&failures));
                 this.status = text.into();
-                this.apply_infos(infos, cx);
-                for row in &mut this.rows {
-                    if keys.contains(&project_key(&row.info.path)) {
-                        row.source = DataState::Cleaned;
-                    }
-                }
                 cx.notify();
             })
             .ok();
@@ -2724,8 +2855,12 @@ impl RutargetApp {
                                 let path = row.info.path.clone();
                                 let target_dirs = row.info.target_dirs.clone();
                                 let source = row.source;
-                                // 扫描中的行显示实时已遍历大小，数字持续增长
-                                let live_size = row.live_size.filter(|_| this.scanning);
+                                // 扫描中的行显示实时已遍历大小，数字持续增长。
+                                // 正在清理/已清理的行不显示实时值：清理时目录在删，
+                                // 实时字节数已无意义，而且状态列会与「清理中」冲突。
+                                let live_size = row
+                                    .live_size
+                                    .filter(|_| this.scanning && !source.is_cleaning());
                                 let size_text =
                                     format_size(live_size.unwrap_or(row.info.target_size));
                                 let last_text = row
@@ -2792,20 +2927,13 @@ impl RutargetApp {
                                         )
                                     })
                                     .child({
-                                        let live = row.live_size.is_some() && this.scanning;
-                                        let label = if live {
-                                            "统计中"
-                                        } else {
-                                            source.label(this.scanning)
-                                        };
-                                        let hint = if live {
-                                            SharedString::from(
-                                                "正在遍历 target 目录，右侧大小实时增长",
-                                            )
-                                        } else {
-                                            SharedString::from(source.hint(this.scanning))
-                                        };
-                                        let mut cell = div()
+                                        // 清理状态优先：正在清理/已清理时不再显示「统计中」，
+                                        // 否则图标与文字会对不上。
+                                        let live = row.live_size.is_some()
+                                            && this.scanning
+                                            && !source.is_cleaning();
+                                        let (label, hint) = source.display(this.scanning, live);
+                                        let cell = div()
                                             .id(("state", ix))
                                             .w(px(72.))
                                             .flex()
@@ -2813,16 +2941,20 @@ impl RutargetApp {
                                             .gap(px(4.))
                                             .text_xs()
                                             .text_color(source.color());
-                                        if matches!(source, DataState::Cleaning) {
-                                            cell = cell.child(
+                                        let cell = if matches!(source, DataState::Cleaning) || live
+                                        {
+                                            cell.child(
                                                 Spinner::new()
                                                     .with_size(px(12.))
                                                     .color(source.color()),
-                                            );
-                                        }
+                                            )
+                                        } else {
+                                            cell
+                                        };
                                         cell.child(SharedString::from(label)).tooltip(
                                             move |window, cx| {
-                                                Tooltip::new(hint.clone()).build(window, cx)
+                                                Tooltip::new(SharedString::from(hint))
+                                                    .build(window, cx)
                                             },
                                         )
                                     })
@@ -3870,5 +4002,24 @@ mod tests {
             assert_eq!(root_index_of(&roots, Path::new("E:\\code\\App")), Some(0));
             assert_eq!(root_index_of(&roots, Path::new("D:/other")), None);
         }
+    }
+
+    /// 扫描与清理同时发生时，状态列以清理为准，不能出现「图标清理、文字统计中」
+    #[test]
+    fn cleaning_state_overrides_live_scanning_label() {
+        // 正在清理 + 扫描残留的实时值 → 显示清理中…
+        assert_eq!(
+            DataState::Cleaning.display(true, true),
+            ("清理中…", "正在清理该项目的 target 目录")
+        );
+        // 已清理也不该被「统计中」盖住
+        assert_eq!(
+            DataState::Cleaned.display(true, true),
+            ("已清理", "清理已完成，已重新统计该项目")
+        );
+        // 纯扫描中的行仍显示统计中
+        assert_eq!(DataState::Refreshing.display(true, true).0, "统计中");
+        // 扫描结束后回到正常文案
+        assert_eq!(DataState::Refreshing.display(false, false).0, "未刷新");
     }
 }
