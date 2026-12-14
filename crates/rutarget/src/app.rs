@@ -17,7 +17,7 @@ use rgpui::{
     prelude::*, px, rgb, size, uniform_list,
 };
 
-use rutarget_cleaner::{CleanLevel, clean_detailed_with_progress, detect_in_use};
+use rutarget_cleaner::{CleanLevel, clean_detailed_cancellable, detect_in_use};
 use rutarget_core::format::{format_count, format_date, format_relative_time, format_size};
 use rutarget_core::fsutil::project_key;
 use rutarget_core::scan_state::{
@@ -906,6 +906,8 @@ pub struct RutargetApp {
     /// 清理任务（只保留最新一个，仅用于生命周期；不要用 drop 取消——
     /// 取消会跳过收尾逻辑，导致清理标记残留、行一直停在「清理中」）
     clean_task: Option<Task<()>>,
+    /// 清理取消令牌：「取消清理」按钮触发，删除热点检查后尽快退出
+    clean_cancel: CancelToken,
     /// 清理进度（None 表示没有清理在跑），驱动状态栏文案与进度条
     clean_progress: Option<CleanProgress>,
     /// 正在后台补算文件数的项目 key（旧缓存没有文件数，点开详情时补算一次）
@@ -1099,6 +1101,7 @@ impl RutargetApp {
             )),
             target_cache,
             clean_task: None,
+            clean_cancel: CancelToken::new(),
             clean_progress: None,
             file_count_pending: None,
             settings_task: None,
@@ -2177,8 +2180,28 @@ impl RutargetApp {
         level: CleanLevel,
         cx: &mut Context<Self>,
     ) {
+        // 已在清理时不再启动第二轮：新旧任务会争用同一份进度/状态，收尾还会互相覆盖
+        if self.clean_progress.is_some() {
+            self.status = "正在清理，请先取消或等待完成".into();
+            cx.notify();
+            return;
+        }
         let total = targets.len();
+        if total == 0 {
+            return;
+        }
         let keys: Vec<String> = targets.iter().map(|p| project_key(p)).collect();
+        // 记住各行原始状态：取消时把尚未开始的项目恢复回去，不留「等待清理」残影
+        let original_sources: Vec<DataState> = keys
+            .iter()
+            .map(|key| {
+                self.rows
+                    .iter()
+                    .find(|r| project_key(&r.info.path) == *key)
+                    .map(|r| r.source)
+                    .unwrap_or(DataState::Scanned)
+            })
+            .collect();
         // 进度分母：target 大小（字节）与 target 里的文件数（扫描时已统计）。
         // 文件数没有时退回字节进度。
         let expected: Vec<u64> = targets
@@ -2240,6 +2263,9 @@ impl RutargetApp {
             started: std::time::Instant::now(),
         });
         cx.notify();
+        // 每轮清理复用同一个令牌：开始前重置，按钮点击后由删除热点检查并退出
+        self.clean_cancel.reset();
+        let cancel = self.clean_cancel.clone();
         let cleaning_keys = self.scan_cleaning_keys.clone();
         // 上一个清理任务不要 drop（drop 会取消它）：取消会跳过收尾逻辑，
         // 清理标记残留、行会永远停在「清理中」。
@@ -2250,7 +2276,12 @@ impl RutargetApp {
             let mut freed_total = 0u64;
             let mut failures: Vec<rutarget_cleaner::CleanFailure> = Vec::new();
             let mut done = 0usize;
+            let mut cancelled = false;
             for (ix, path) in targets.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 let key = keys[ix].clone();
                 let name = project_name(path);
                 let expect = expected[ix];
@@ -2298,8 +2329,9 @@ impl RutargetApp {
                 let finished_bg = finished.clone();
                 let clean_path = path.clone();
                 let scan_path = path.clone();
+                let cancel_bg = cancel.clone();
                 let bg = cx.background_spawn(async move {
-                    let result = clean_detailed_with_progress(
+                    let result = clean_detailed_cancellable(
                         &clean_path,
                         level,
                         &mut |delta, delta_files| {
@@ -2307,6 +2339,7 @@ impl RutargetApp {
                             live_files_bg
                                 .fetch_add(delta_files, std::sync::atomic::Ordering::Relaxed);
                         },
+                        &cancel_bg,
                     );
                     // 删除结束就放行轮询，之后的重新统计体积单独提示，
                     // 免得大 target 被清成空目录后还要再走一遍时看起来像卡住
@@ -2321,6 +2354,7 @@ impl RutargetApp {
                     let freed = live.load(std::sync::atomic::Ordering::Relaxed);
                     let files = live_files.load(std::sync::atomic::Ordering::Relaxed);
                     let last = finished.load(std::sync::atomic::Ordering::Acquire);
+                    let cancel_ui = cancel.clone();
                     this.update(cx, |this, cx| {
                         let text = if let Some(p) = &mut this.clean_progress {
                             p.freed = freed;
@@ -2343,7 +2377,12 @@ impl RutargetApp {
                                 freed_total,
                             )
                         };
-                        this.clean_status = Some(text.into());
+                        // 取消后不再让轮询文案盖掉「正在取消清理…」
+                        this.clean_status = Some(if cancel_ui.is_cancelled() {
+                            "正在取消清理…".into()
+                        } else {
+                            text.into()
+                        });
                         this.refresh_status();
                         cx.notify();
                     })
@@ -2352,8 +2391,8 @@ impl RutargetApp {
                         break;
                     }
                 }
-                // 换进度条状态：删除完了，接下来是重新统计体积
-                {
+                // 换进度条状态：删除完了，接下来是重新统计体积（取消则跳过）
+                if !cancel.is_cancelled() {
                     let name = name.clone();
                     this.update(cx, |this, cx| {
                         this.clean_status =
@@ -2368,16 +2407,29 @@ impl RutargetApp {
                     Ok(outcome) => (outcome.freed, outcome.failures.clone(), None),
                     Err(err) => (0, Vec::new(), Some(err.to_string())),
                 };
+                // 取消可能发生在拆块/删除途中，也可能用户按键时还没轮到这一项
+                let cancelled_now = result
+                    .as_ref()
+                    .map(|outcome| outcome.cancelled)
+                    .unwrap_or(false)
+                    || cancel.is_cancelled();
                 if let Ok(mut g) = cleaning_keys.lock() {
                     g.remove(&key);
                 }
                 freed_total += freed;
                 failures.extend(failure_list);
-                done = ix + 1;
+                if cancelled_now {
+                    cancelled = true;
+                } else {
+                    done = ix + 1;
+                }
                 {
                     let key = key.clone();
                     let name = name.clone();
                     let failed = failed.clone();
+                    let keys = keys.clone();
+                    let original_sources = original_sources.clone();
+                    let cleaning_keys = cleaning_keys.clone();
                     this.update(cx, |this, cx| {
                         // 重新统计该项目的体积（清理后通常为 0）
                         this.apply_infos(infos, cx);
@@ -2386,14 +2438,35 @@ impl RutargetApp {
                             .iter_mut()
                             .find(|r| project_key(&r.info.path) == key)
                         {
-                            row.source = if failed.is_some() {
+                            // 取消后只删了一部分，统一标成「最新」；原始状态已不可信
+                            row.source = if cancelled_now || failed.is_some() {
                                 DataState::Scanned
                             } else {
                                 DataState::Cleaned
                             };
                             row.live_size = None;
-                            // 清理完成后取消勾选，避免下次误操作同一批
-                            row.selected = false;
+                            // 完成后取消勾选避免误操作；取消则保留勾选，方便重试
+                            if !cancelled_now {
+                                row.selected = false;
+                            }
+                        }
+                        if cancelled_now {
+                            // 尚未开始的项目恢复原状态并放行扫描，不留「等待清理」残影
+                            for (j, rest_key) in keys.iter().enumerate().skip(ix + 1) {
+                                for row in &mut this.rows {
+                                    if project_key(&row.info.path) == *rest_key {
+                                        row.source = original_sources[j];
+                                        row.live_size = None;
+                                    }
+                                }
+                                if let Ok(mut g) = cleaning_keys.lock() {
+                                    g.remove(rest_key);
+                                }
+                            }
+                            this.clean_status = Some("正在取消清理…".into());
+                            this.refresh_status();
+                            cx.notify();
+                            return;
                         }
                         let mut text = if total == 1 {
                             format!(
@@ -2417,11 +2490,29 @@ impl RutargetApp {
                     })
                     .ok();
                 }
+                if cancelled_now {
+                    break;
+                }
             }
-            // 收尾：清掉进度条并汇总本次释放量与失败诊断
+            // 收尾：清掉进度条并汇总本次释放量与失败诊断；取消用单独文案，
+            // 强调这是主动中止而非完成，且已释放的空间不会回滚
             this.update(cx, |this, cx| {
                 this.clean_progress = None;
-                let mut text = if total == 1 {
+                let mut text = if cancelled {
+                    if total == 1 {
+                        format!(
+                            "已取消清理 · 已释放 {}（{}，已中断项统计已刷新）",
+                            format_size(freed_total),
+                            level.label()
+                        )
+                    } else {
+                        format!(
+                            "已取消清理 {done}/{total} 个项目 · 已释放 {}（{}，已中断项统计已刷新）",
+                            format_size(freed_total),
+                            level.label()
+                        )
+                    }
+                } else if total == 1 {
                     format!(
                         "清理完成 · 共释放 {}（{}）",
                         format_size(freed_total),
@@ -2435,12 +2526,45 @@ impl RutargetApp {
                     )
                 };
                 text.push_str(&format_clean_failures(&failures));
+                if cancelled {
+                    // 兜底：取消发生在任务刚启动、一项都还没处理时，上面的逐项收尾
+                    // 不会运行。只恢复仍停在清理态的行，避免覆盖已写入的新统计值。
+                    for (j, key) in keys.iter().enumerate() {
+                        for row in &mut this.rows {
+                            if project_key(&row.info.path) == *key
+                                && matches!(row.source, DataState::Cleaning | DataState::Queued)
+                            {
+                                row.source = original_sources[j];
+                                row.live_size = None;
+                            }
+                        }
+                    }
+                    if let Ok(mut g) = cleaning_keys.lock() {
+                        for key in &keys {
+                            g.remove(key);
+                        }
+                    }
+                }
                 this.clean_status = None;
                 this.status = text.into();
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// 取消当前清理：请求后台尽快停止，已删除的部分不会回滚。
+    ///
+    /// 真正的收尾（恢复行状态、清掉进度条与汇总文案）由清理任务检测到令牌后完成，
+    /// 这里只做即时反馈，避免用户点了按钮却看不到任何变化。
+    fn cancel_clean(&mut self, cx: &mut Context<Self>) {
+        if self.clean_progress.is_none() {
+            return;
+        }
+        self.clean_cancel.cancel();
+        self.clean_status = Some("正在取消清理…".into());
+        self.refresh_status();
+        cx.notify();
     }
 
     fn toggle_selected(&mut self, ix: usize, on: bool, cx: &mut Context<Self>) {
@@ -2628,7 +2752,10 @@ impl RutargetApp {
                 .map(|row| row.info.name.clone())
                 .unwrap_or_default(),
         );
-        let button = Button::new((id, ix)).small().label(label);
+        let button = Button::new((id, ix))
+            .small()
+            .label(label)
+            .disabled(self.clean_progress.is_some());
         let button = if danger {
             button.danger()
         } else {
@@ -2750,7 +2877,7 @@ impl RutargetApp {
                     .small()
                     .label("清理选中")
                     .icon(IconName::Delete)
-                    .disabled(selected_count == 0)
+                    .disabled(selected_count == 0 || self.clean_progress.is_some())
                     .dropdown_menu(move |menu, _, _| {
                         let mut menu = menu;
                         for (label, level, danger) in [
@@ -2780,6 +2907,17 @@ impl RutargetApp {
                         }
                         menu
                     })
+            })
+            // 清理中在工具栏右侧、清理按钮旁显示「取消清理」
+            .when(self.clean_progress.is_some(), |this| {
+                this.child(
+                    Button::new("cancel-clean")
+                        .outline()
+                        .small()
+                        .label("取消清理")
+                        .icon(IconName::CircleX)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_clean(cx))),
+                )
             })
     }
 

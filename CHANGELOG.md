@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+## [0.2.2] - 2026-12-14
+
+### 新增
+
+- **取消清理**：清理进行中工具栏出现「取消清理」按钮。点击后后台在拆块、并行删除与 `cargo clean` 等待处检查取消令牌并尽快停止；已释放空间保留并计入状态栏，尚未开始的排队项目恢复原状态，清理期间禁止再次发起新清理以免状态互相覆盖。取消后收尾文案会提示“已中断项统计已刷新”。
+
 ## [0.2.1] - 2026-12-11
 
 补丁版本：修复 Windows GUI 调用 `cargo clean` 弹出控制台窗口，并将命令行工具作为独立安装包发布。
@@ -14,6 +22,7 @@
 
 - **cargo clean 弹出控制台窗口**：Windows GUI 调用官方 `cargo clean` 时不再临时弹出黑色命令框，通过 `CREATE_NO_WINDOW` 标志抑制。
 
+[0.2.2]: https://github.com/launcher-rs/rutarget/releases/tag/v0.2.2
 [0.2.1]: https://github.com/launcher-rs/rutarget/releases/tag/v0.2.1
 
 ## [0.2.0] - 2026-12-11
