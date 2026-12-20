@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 变更
+
+- **rgpui 升级为正式版**：GUI 依赖（`rgpui`、`rgpui-platform`、`rgpui-markdown`）从 Git 分支 `feat/1.9.0` 切换为 crates.io 正式发布的 `1.9.0`；移除原 `[patch.crates-io]` 重定向，主程序与 `rgpui-extra` 统一使用 crates.io 版本，避免两套不兼容的类型。
+
 ## [0.2.2] - 2026-12-14
 
 ### 新增

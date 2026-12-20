@@ -43,15 +43,16 @@ rutarget 采用**两阶段扫描 + 浅层指纹缓存**：阶段 1 快速发现�
 ## 依赖
 
 - Rust edition 2024，大部分依赖来自 crates.io（clap、tokio、walkdir、ignore、toasty、chrono、serde 等）。
-- GUI 依赖 [rgpui](https://github.com/launcher-rs/rgpui) 的 `feat/1.9.0` 分支，以 Git 依赖方式引入：
+- GUI 依赖 [rgpui](https://github.com/launcher-rs/rgpui) 正式发布的 `1.9.0` 版本，统一从 crates.io 引入：
 
   ```toml
-  rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-  rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+  rgpui = "1.9.0"
+  rgpui-platform = "1.9.0"
+  rgpui-markdown = "1.9.0"
   ```
 
-  命令行部分（`rutarget-cli`）不依赖 rgpui，可独立构建，无需拉取该仓库。
-- 应用内升级使用 [rgpui-extra](https://github.com/launcher-rs/rgpui-extra) 的 `0.2` 版本（`updater` 组件）。由于它自身依赖 crates.io 上的 rgpui，仓库通过 `[patch.crates-io]` 把 rgpui 统一到上面的 Git 源，避免混入两套不兼容的类型。
+  命令行部分（`rutarget-cli`）不依赖 rgpui，可独立构建。
+- 应用内升级使用 [rgpui-extra](https://github.com/launcher-rs/rgpui-extra) 的 `0.2` 版本（`updater` 组件）。它与主程序统一使用 crates.io 的 rgpui `1.9.0`，无需 `[patch.crates-io]` 重定向，不会出现两套不兼容的类型。
 
 ## 构建与运行
 
