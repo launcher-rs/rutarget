@@ -5,9 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 
-use rutarget_cleaner::{CleanLevel, clean};
+use rutarget_cleaner::{CleanLevel, clean_detailed};
 use rutarget_core::format::{format_date, format_relative_time, format_size};
 use rutarget_core::{ProjectInfo, Store};
 use rutarget_scanner::Scanner;
@@ -31,6 +31,13 @@ enum Commands {
         dirs: Vec<PathBuf>,
     },
     /// 清理指定项目的 target（默认只清 incremental 缓存）
+    #[command(group(ArgGroup::new("clean_level").args([
+        "incremental",
+        "debug",
+        "release",
+        "all",
+        "cargo_clean",
+    ])))]
     Clean {
         /// 项目名或项目路径
         project: String,
@@ -68,12 +75,13 @@ async fn main() {
         Commands::Scan { dirs } => cmd_scan(&dirs).await,
         Commands::Clean {
             project,
-            incremental,
             debug,
             release,
             all,
             cargo_clean,
+            ..
         } => {
+            // 五个级别参数由 clap 的 ArgGroup 保证互斥，这里只需按优先级取值。
             let level = if cargo_clean {
                 CleanLevel::CargoAll
             } else if all {
@@ -83,8 +91,6 @@ async fn main() {
             } else if debug {
                 CleanLevel::Debug
             } else {
-                // --incremental 为默认级别（含显式传入）
-                let _ = incremental;
                 CleanLevel::Incremental
             };
             cmd_clean(&project, level).await
@@ -105,17 +111,22 @@ async fn cmd_list() -> rutarget_core::Result<()> {
         println!("尚无扫描记录，请先运行：rutarget scan <目录>");
         return Ok(());
     }
-    println!("{:<24} {:>10}   {:<12} 路径", "项目", "Target", "最后构建");
+    println!(
+        "{} {:>10}   {} 路径",
+        pad("项目", 24),
+        "Target",
+        pad("最后构建", 12)
+    );
     for snap in &snaps {
         let last_build = snap
             .last_build
             .map(format_relative_time)
             .unwrap_or_else(|| "从未构建".to_string());
         println!(
-            "{:<24} {:>10}   {:<12} {}",
-            truncate(&snap.name, 24),
+            "{} {:>10}   {} {}",
+            pad(&snap.name, 24),
             format_size(snap.size),
-            last_build,
+            pad(&last_build, 12),
             snap.path.display()
         );
     }
@@ -160,13 +171,29 @@ async fn cmd_scan(dirs: &[PathBuf]) -> rutarget_core::Result<()> {
     Ok(())
 }
 
-/// 清理项目
+/// 清理项目，并把清理后的体积写回历史
 async fn cmd_clean(project: &str, level: CleanLevel) -> rutarget_core::Result<()> {
     let store = Store::open_default().await?;
     let path = resolve_project(&store, project).await?;
     println!("清理 {} 的{} ...", path.display(), level.label());
-    let freed = clean(&path, level)?;
-    println!("已释放 {}", format_size(freed));
+    let result = clean_detailed(&path, level)?;
+    println!("已释放 {}", format_size(result.freed));
+    for failure in &result.failures {
+        eprintln!(
+            "  无法删除 {}：{}（{}）",
+            failure.path.display(),
+            failure.message,
+            failure.advice()
+        );
+    }
+    if result.was_cancelled() {
+        println!("清理已取消（已删除的部分不会回滚）");
+    }
+    // 清理后重新统计并入库，保证 list / history 看到的是最新大小
+    let infos = Scanner::new().scan_projects(std::slice::from_ref(&path));
+    if !infos.is_empty() {
+        store.record_scan(&infos).await?;
+    }
     Ok(())
 }
 
@@ -212,10 +239,10 @@ fn print_row(info: &ProjectInfo) {
         .map(format_relative_time)
         .unwrap_or_else(|| "从未构建".to_string());
     println!(
-        "{:<24} {:>10}   {:<12} {}",
-        truncate(&info.name, 24),
+        "{} {:>10}   {} {}",
+        pad(&info.name, 24),
         format_size(info.target_size),
-        last_build,
+        pad(&last_build, 12),
         info.path.display()
     );
 }
@@ -242,12 +269,55 @@ async fn resolve_project(store: &Store, input: &str) -> rutarget_core::Result<Pa
     }
 }
 
-/// 截断过长名称（按字符数）
+/// 单个字符的显示宽度：ASCII 1 列，中日韩等宽字符 2 列。
+fn char_width(c: char) -> usize {
+    if c.is_ascii() { 1 } else { 2 }
+}
+
+/// 字符串的显示宽度（终端列数）。
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// 按显示宽度截断过长名称（超出时以 `..` 结尾）。
 fn truncate(name: &str, max: usize) -> String {
-    if name.chars().count() <= max {
-        name.to_string()
-    } else {
-        let cut: String = name.chars().take(max.saturating_sub(2)).collect();
-        format!("{cut}..")
+    if display_width(name) <= max {
+        return name.to_string();
+    }
+    let budget = max.saturating_sub(2);
+    let mut width = 0;
+    let mut out = String::new();
+    for c in name.chars() {
+        let w = char_width(c);
+        if width + w > budget {
+            break;
+        }
+        width += w;
+        out.push(c);
+    }
+    out.push_str("..");
+    out
+}
+
+/// 左对齐补空格到指定显示宽度（`{:<N}` 按字符数补齐，中文会错位）。
+fn pad(text: &str, width: usize) -> String {
+    let text = truncate(text, width);
+    let fill = width.saturating_sub(display_width(&text));
+    format!("{text}{}", " ".repeat(fill))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_and_pad_count_display_width() {
+        // 中文按 2 列计：4 个汉字 = 8 列
+        assert_eq!(display_width("项目目录"), 8);
+        assert_eq!(truncate("项目目录测试", 10), "项目目录..");
+        assert_eq!(pad("项目", 8), "项目    ");
+        // ASCII 行为不变
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(pad("hello", 8), "hello   ");
     }
 }

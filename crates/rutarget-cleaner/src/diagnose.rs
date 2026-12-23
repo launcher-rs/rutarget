@@ -66,6 +66,14 @@ impl CleanFailure {
 /// 为保证弹确认框时的响应速度，最多检查 `MAX_EXE_CHECK` 个文件，
 /// 且整个检测有 [`CHECK_BUDGET`] 的时间预算（超时即返回已查到的结果）。
 pub fn detect_in_use(project_path: &Path) -> Vec<PathBuf> {
+    detect_in_use_many(std::slice::from_ref(&project_path.to_path_buf()))
+}
+
+/// 批量版本的占用检测：所有项目共享同一个时间预算与检查上限。
+///
+/// 逐个项目各算一份预算会让批量清理前的检测随选中数量线性变慢
+/// （N 个项目最坏 N × 120ms，全部发生在 UI 线程），因此这里统一限流。
+pub fn detect_in_use_many(project_paths: &[PathBuf]) -> Vec<PathBuf> {
     // 只有 Windows 会锁定运行中的可执行文件；Unix 允许删除运行中的文件，
     // 且只读文件也会导致写打开失败，误报率高，故不做检测。
     if cfg!(not(windows)) {
@@ -73,15 +81,17 @@ pub fn detect_in_use(project_path: &Path) -> Vec<PathBuf> {
     }
     let deadline = Instant::now() + CHECK_BUDGET;
     let mut candidates = Vec::new();
-    for target in targetdir::all(project_path) {
-        if Instant::now() >= deadline {
+    for project_path in project_paths {
+        if Instant::now() >= deadline || candidates.len() >= MAX_EXE_CHECK {
             break;
         }
-        if target.is_dir() {
-            collect_executables(&target, &mut candidates, 0, deadline);
-        }
-        if candidates.len() >= MAX_EXE_CHECK {
-            break;
+        for target in targetdir::all(project_path) {
+            if Instant::now() >= deadline || candidates.len() >= MAX_EXE_CHECK {
+                break;
+            }
+            if target.is_dir() {
+                collect_executables(&target, &mut candidates, 0, deadline);
+            }
         }
     }
     candidates

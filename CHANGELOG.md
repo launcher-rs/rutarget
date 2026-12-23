@@ -2,11 +2,25 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.3.0] - 2026-12-23
 
 ### 变更
 
 - **rgpui 升级为正式版**：GUI 依赖（`rgpui`、`rgpui-platform`、`rgpui-markdown`）从 Git 分支 `feat/1.9.0` 切换为 crates.io 正式发布的 `1.9.0`；移除原 `[patch.crates-io]` 重定向，主程序与 `rgpui-extra` 统一使用 crates.io 版本，避免两套不兼容的类型。
+- **CLI 清理**：五个清理级别参数改为互斥（同时传会直接报错）；清理失败会逐条给出原因与可操作建议；清理后自动重新统计并写入历史；表格按显示宽度对齐，中文项目名不再错位。
+- **CI**：新增 Windows 测试任务，覆盖只在 Windows 生效的用例（文件占用检测、只读文件删除等）。
+- `dirs` 依赖升级到 7，与 rgpui 使用同一大版本，减少重复编译。
+
+### 修复
+
+- **取消扫描污染体积缓存**：取消时进行中的项目只统计了一部分，旧实现会把部分体积当作完整结果写入缓存，导致下次启动一直复用偏小的数值。现在取消的批次整批丢弃，且每轮扫描使用独立取消令牌。
+- **统计失败被缓存为 0 B**：扫描出错（权限、磁盘忙等）不再把 0 字节写入缓存，失败项目保留旧值并在下次扫描重试。
+- **批量清理前界面卡顿**：占用检测改为整批共享 120ms 时间预算与检查上限，选中项目越多不再线性变慢。
+- **清理进度分母错误**：清理 incremental / debug / release 时按对应产物大小计算百分比，进度条与剩余时间不再永远到不了 100%。
+- **`target-*` 目录误判**：识别额外 target 目录时要求 Cargo 专属产物标记（`.rustc_info.json`、`deps` / `.fingerprint` 等），不再仅凭 `CACHEDIR.TAG` 或 `debug` 目录名，降低误删非 Cargo 缓存的风险。
+- **设置写入丢失**：不同设置项的持久化任务不再互相取消。
+- **详情选中项丢失**：扫描刷新列表、排序后按项目路径保持选中项，不再跳回第一行。
+- **历史查询变慢**：为 `target_stats(project_id, id)` 补索引，最新快照与历史只查相关行，不再全表载入。
 
 ## [0.2.2] - 2026-12-14
 
@@ -64,3 +78,4 @@
 - **启动项目数虚高**：扫描发现阶段过滤 workspace 成员候选，避免误计。
 
 [0.2.0]: https://github.com/launcher-rs/rutarget/releases/tag/v0.2.0
+[0.3.0]: https://github.com/launcher-rs/rutarget/releases/tag/v0.3.0

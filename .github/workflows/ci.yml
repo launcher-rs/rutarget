@@ -74,3 +74,20 @@ jobs:
       - name: 单元测试（cargo test --workspace）
         shell: bash
         run: cargo test --workspace
+
+  # Windows 专属逻辑（文件占用检测、只读文件删除等）只在 Windows 生效，
+  # 发布产物也只有 Windows：在 Windows 上再跑一遍全量测试。
+  test-windows:
+    name: test (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 单元测试（cargo test --workspace）
+        shell: bash
+        run: cargo test --workspace

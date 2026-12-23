@@ -72,8 +72,6 @@ pub struct ProjectInfo {
     pub name: String,
     /// 项目根目录（含 Cargo.toml）
     pub path: PathBuf,
-    /// 主 target 目录（未构建时为 None）
-    pub target_dir: Option<PathBuf>,
     /// 项目下发现的全部 target 目录（含 `target-shim` 等环境变量指定的目录）
     pub target_dirs: Vec<PathBuf>,
     /// 所有 target 目录的大小合计（字节），未构建为 0

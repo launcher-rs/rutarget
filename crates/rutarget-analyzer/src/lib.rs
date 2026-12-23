@@ -54,7 +54,6 @@ pub fn project_info_from_cache(
     ProjectInfo {
         name,
         path: path.to_path_buf(),
-        target_dir: target_dirs.first().cloned(),
         target_dirs,
         target_size: entry.size,
         file_count: entry.files,
@@ -102,7 +101,6 @@ impl TargetAnalyzer {
             return Ok(ProjectInfo {
                 name,
                 path: path.to_path_buf(),
-                target_dir: None,
                 target_dirs: Vec::new(),
                 target_size: 0,
                 file_count: 0,
@@ -146,7 +144,6 @@ impl TargetAnalyzer {
         Ok(ProjectInfo {
             name,
             path: path.to_path_buf(),
-            target_dir: target_dirs.first().cloned(),
             target_dirs,
             target_size: breakdown.total,
             file_count,
@@ -188,8 +185,8 @@ enum EntryScan {
 
 /// 分析 target 目录：返回空间分解与最后构建时间
 ///
-/// target 根下的条目（profiles / 交叉编译目录 / 其余目录）并行扫描；
-/// 体积最大的场景是多个 profile 目录各自深递归，线程间互不干扰。
+/// target 根下的条目逐个归类；每个目录内部的递归遍历由 `fsutil` 的并行
+/// walker 完成（线程数有上限），避免深层目录把 CPU 与磁盘打满。
 pub fn analyze_target(target_dir: &Path) -> Result<TargetScan> {
     analyze_target_cancellable(target_dir, &CancelToken::default())
 }
@@ -280,7 +277,7 @@ pub fn analyze_target_cancellable_with_progress(
     })
 }
 
-/// 扫描 target 根下的单个条目（并行执行的单元）
+/// 扫描 target 根下的单个条目
 fn scan_target_entry(
     entry: &EntryMeta,
     cancel: &CancelToken,

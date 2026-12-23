@@ -204,7 +204,6 @@ impl Scanner {
                 cached: Some(ProjectInfo {
                     name,
                     path: dir.to_path_buf(),
-                    target_dir: None,
                     target_dirs: Vec::new(),
                     target_size: 0,
                     file_count: 0,
@@ -238,11 +237,14 @@ impl Scanner {
     }
 
     /// 阶段 2：深度统计一个缓存未命中的项目，返回（结果, 需写入缓存的条目, key）。
+    ///
+    /// 统计失败或中途取消时返回 `None`：此时 analyzer 的结果并不完整，
+    /// 若照常写缓存，下次浅层指纹一致就会一直复用偏小（甚至为 0）的体积。
     pub fn analyze_miss(
         &self,
         dir: &Path,
         cancel: &CancelToken,
-    ) -> (ProjectInfo, TargetCacheEntry, String) {
+    ) -> Option<(ProjectInfo, TargetCacheEntry, String)> {
         let target_dirs: Vec<PathBuf> = targetdir::all(dir)
             .into_iter()
             .filter(|d| d.is_dir())
@@ -252,27 +254,27 @@ impl Scanner {
         let info = self
             .analyzer
             .scan_with_cancel_and_progress(dir, cancel, self.live_bytes.as_deref())
-            .unwrap_or_else(|_| ProjectInfo {
-                name: dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                path: dir.to_path_buf(),
-                target_dir: target_dirs.first().cloned(),
-                target_dirs: target_dirs.clone(),
-                target_size: 0,
-                file_count: 0,
-                breakdown: None,
-                target_breakdowns: Vec::new(),
-                last_build: None,
-            });
+            .ok()?;
+        // 取消时 analyzer 只返回已遍历部分，不能当作完整结果写缓存
+        if cancel.is_cancelled() {
+            return None;
+        }
         let entry = cache_entry_from(&info, fingerprint);
-        (info, entry, key)
+        Some((info, entry, key))
+    }
+
+    /// 为已统计的项目生成缓存条目（清理后的定向重算回写缓存用）。
+    ///
+    /// 没有 target 目录时返回 `None`：项目已被删空，不需要缓存。
+    pub fn cache_entry(&self, info: &ProjectInfo) -> Option<TargetCacheEntry> {
+        let fingerprint = targetdir::shallow_fingerprint(&info.target_dirs)?;
+        Some(cache_entry_from(info, fingerprint))
     }
 
     /// 阶段 2：批量深度统计缓存未命中的项目（批次内并行，便于逐批上报进度）。
     ///
-    /// 返回长度与 `dirs` 一致；取消时未完成的项为 `None`。
+    /// 返回长度与 `dirs` 一致；取消时未完成的项为 `None`，统计失败的项目
+    /// 同样为 `None`（不写缓存，界面保留旧值）。
     /// Stage 2: analyze projects that missed cache. Returns None for cancelled/skipped items.
     pub fn analyze_batch(
         &self,
@@ -297,9 +299,9 @@ impl Scanner {
             dirs,
             move |dir| {
                 if should_skip(dir) || cancel_for.is_cancelled() {
-                    return None::<(ProjectInfo, TargetCacheEntry, String)>;
+                    return None;
                 }
-                Some(self.analyze_miss(dir, &cancel_for))
+                self.analyze_miss(dir, &cancel_for)
             },
             cancel,
         );
@@ -584,7 +586,9 @@ mod tests {
         let cache = TargetCache::new();
         let prepared = scanner.prepare_project(&dirs[0], &cache);
         assert!(prepared.cached.is_none());
-        let (info, entry, key) = scanner.analyze_miss(&dirs[0], &cancel);
+        let (info, entry, key) = scanner
+            .analyze_miss(&dirs[0], &cancel)
+            .expect("首次统计应成功");
         assert_eq!(info.target_size, 100);
         let mut cache = cache;
         cache.insert(key, entry);
@@ -615,7 +619,34 @@ mod tests {
 
         let prepared = Scanner::new().prepare_project(&root, &TargetCache::new());
         assert!(prepared.no_target, "无 target 目录应标记 no_target");
-        assert_eq!(prepared.cached.unwrap().target_size, 0);
+        let info = prepared.cached.unwrap();
+        assert_eq!(info.target_size, 0);
+        assert!(
+            Scanner::new().cache_entry(&info).is_none(),
+            "无 target 目录时不应生成缓存条目"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 取消中的深度统计不能产出缓存条目：部分体积一旦入库，会被长期复用
+    #[test]
+    fn cancelled_analyze_miss_is_not_cacheable() {
+        let root =
+            std::env::temp_dir().join(format!("rutarget-cancel-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("demo");
+        let deps = project.join("target/debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(deps.join("f.bin"), vec![0u8; 64]).unwrap();
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(
+            Scanner::new().analyze_miss(&project, &cancel).is_none(),
+            "已取消时不应返回可写入缓存的结果"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -641,9 +672,13 @@ mod tests {
         let prepared = scanner.prepare_project(&project, &TargetCache::new());
         assert!(prepared.cached.is_none());
 
-        let (info, entry, key) = scanner.analyze_miss(&project, &cancel);
+        let (info, entry, key) = scanner
+            .analyze_miss(&project, &cancel)
+            .expect("多 target 项目应统计成功");
         assert_eq!(info.target_size, 150);
         assert_eq!(info.target_breakdowns.len(), 2);
+        // 定向重算的缓存条目应与深度统计的一致（清理后回写缓存依赖它）
+        assert_eq!(scanner.cache_entry(&info).map(|e| e.size), Some(150));
 
         let mut cache = TargetCache::new();
         cache.insert(key, entry);

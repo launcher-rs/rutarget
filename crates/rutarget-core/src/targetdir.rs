@@ -127,15 +127,56 @@ pub fn shallow_fingerprint(target_dirs: &[PathBuf]) -> Option<i64> {
     any.then(|| hasher.finish() as i64)
 }
 
-/// 目录是否像 Cargo target 目录（有 profile 子目录或 Cargo 的标记文件）
+/// 目录是否像 Cargo target 目录。
+///
+/// 不能只凭 `CACHEDIR.TAG` 或一个 `debug`/`release` 子目录名认定：很多非 Cargo
+/// 的构建缓存也这样命名，而清理会把识别出的目录当 target 删除。这里要求
+/// Cargo 专属证据：标记文件，或 profile 目录里真实存在的 Cargo 产物子目录。
 fn looks_like_target_dir(path: &Path) -> bool {
-    path.join("debug").is_dir()
-        || path.join("release").is_dir()
-        || path.join("deps").is_dir()
+    if path.join(".rustc_info.json").is_file() || path.join(".cargo-lock").is_file() {
+        return true;
+    }
+    // 旧布局：产物目录直接挂在 target 根下
+    if path.join("deps").is_dir()
         || path.join("build").is_dir()
         || path.join("incremental").is_dir()
-        || path.join(".rustc_info.json").is_file()
-        || path.join("CACHEDIR.TAG").is_file()
+    {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let child = entry.path();
+        if is_cargo_profile_dir(&child) {
+            return true;
+        }
+        // 交叉编译目录：<triple>/<profile>/...
+        if let Ok(sub_entries) = std::fs::read_dir(&child) {
+            for sub in sub_entries.flatten() {
+                if sub.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && is_cargo_profile_dir(&sub.path())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// profile 目录里是否有 Cargo 的产物标记。
+fn is_cargo_profile_dir(path: &Path) -> bool {
+    path.join("deps").is_dir()
+        || path.join("build").is_dir()
+        || path.join("incremental").is_dir()
+        || path.join(".fingerprint").is_dir()
 }
 
 /// 从项目 `.cargo/config.toml`（优先）或 `.cargo/config` 读取 `build.target-dir`。
@@ -239,10 +280,14 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rutarget-td-all-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("target/debug")).unwrap();
-        fs::create_dir_all(root.join("target-shim/debug")).unwrap();
+        // target-shim 必须是真正的 Cargo 产物布局（profile 下有 deps）
+        fs::create_dir_all(root.join("target-shim/debug/deps")).unwrap();
         fs::write(root.join("target-shim/CACHEDIR.TAG"), "tag").unwrap();
         // 普通目录即使名字以 target- 开头也不应误判
         fs::create_dir_all(root.join("target-notes")).unwrap();
+        // 只有 CACHEDIR.TAG / debug 目录名、没有 Cargo 产物的缓存目录不能当作 target
+        fs::create_dir_all(root.join("target-assets/debug")).unwrap();
+        fs::write(root.join("target-assets/CACHEDIR.TAG"), "tag").unwrap();
 
         let dirs = all(&root);
         assert_eq!(dirs.len(), 2);

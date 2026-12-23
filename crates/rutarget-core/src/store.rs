@@ -25,7 +25,17 @@ const DB_WRITE_RETRY_FOR: Duration = Duration::from_secs(3);
 
 /// 是否为可重试的写冲突（SQLite busy / serialization failure）。
 fn is_retryable_db_error(err: &Error) -> bool {
-    matches!(err, Error::Db(e) if e.is_serialization_failure())
+    match err {
+        Error::Db(e) => {
+            // toasty 通常把 SQLite 的 busy/locked 归入 serialization failure；
+            // 再按错误文本兜底，兼容驱动版本差异。
+            e.is_serialization_failure() || {
+                let text = e.to_string().to_lowercase();
+                text.contains("database is locked") || text.contains("busy")
+            }
+        }
+        _ => false,
+    }
 }
 
 /// 写操作统一包装：先在进程内排队，再对外部偶发锁冲突做退避重试。
@@ -197,22 +207,17 @@ impl Store {
     pub async fn latest_snapshots(&self) -> Result<Vec<ProjectSnapshot>> {
         let mut db = self.db.clone();
         let projects = Project::all().exec(&mut db).await?;
-        let stats = TargetStat::all().exec(&mut db).await?;
-        // 每个项目取 id 最大的一行（即最新快照）
-        let mut latest: HashMap<i64, &TargetStat> = HashMap::new();
-        for stat in &stats {
-            if latest
-                .get(&stat.project_id)
-                .is_none_or(|cur| stat.id > cur.id)
-            {
-                latest.insert(stat.project_id, stat);
-            }
-        }
         // 旧版本可能把 `E:/x` 与 `E:\x` 记成两个项目，读取时按规范化 key 去重，
         // 只保留快照时间最新的一条，界面就不会显示重复项目。
+        // 每个项目只查最新一行（走 project_id 索引），不再把整张表载入内存。
         let mut by_key: HashMap<String, ProjectSnapshot> = HashMap::new();
         for p in &projects {
-            let Some(stat) = latest.get(&p.id) else {
+            let Some(stat) = TargetStat::filter_by_project_id(p.id)
+                .order_by(TargetStat::fields().id().desc())
+                .first()
+                .exec(&mut db)
+                .await?
+            else {
                 continue;
             };
             let snap = ProjectSnapshot {
@@ -246,12 +251,12 @@ impl Store {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stats: Vec<_> = TargetStat::all()
-            .exec(&mut db)
-            .await?
-            .into_iter()
-            .filter(|s| ids.contains(&s.project_id))
-            .collect();
+        let mut stats: Vec<_> = Vec::new();
+        // 只读该项目的行（走 project_id 索引），不再全表载入后过滤
+        for id in ids {
+            let mut rows = TargetStat::filter_by_project_id(id).exec(&mut db).await?;
+            stats.append(&mut rows);
+        }
         stats.sort_by_key(|s| std::cmp::Reverse((s.time, s.id)));
         stats.truncate(limit);
         Ok(stats.iter().map(to_entry).collect())
@@ -278,11 +283,32 @@ impl Store {
         serde_json::from_str(&text).unwrap_or_default()
     }
 
-    /// 写入体积缓存（覆盖式，调用方负责合并）。
+    /// 写入体积缓存（按条目合并进已有缓存，调用方只需传本次变化的部分）。
+    ///
+    /// 合并而不是整表覆盖：扫描和清理可能同时写缓存，各自持有的是不同时刻的
+    /// 快照，直接覆盖会把对方的更新丢掉。
     pub async fn save_target_cache(&self, cache: &TargetCache) -> Result<()> {
-        let text = serde_json::to_string(cache)
-            .map_err(|err| Error::Message(format!("序列化体积缓存失败: {err}")))?;
-        self.set_setting(TARGET_CACHE_KEY, &text).await
+        retry_db_write(|| async {
+            let mut db = self.db.clone();
+            let current = Setting::all()
+                .filter(Setting::fields().key().eq(TARGET_CACHE_KEY))
+                .first()
+                .exec(&mut db)
+                .await?;
+            let mut merged: TargetCache = current
+                .as_ref()
+                .and_then(|s| serde_json::from_str(&s.value).ok())
+                .unwrap_or_default();
+            merged.extend(cache.clone());
+            let text = serde_json::to_string(&merged)
+                .map_err(|err| Error::Message(format!("序列化体积缓存失败: {err}")))?;
+            Setting::upsert_by_key(TARGET_CACHE_KEY)
+                .value(&text)
+                .exec(&mut db)
+                .await?;
+            Ok(())
+        })
+        .await
     }
 
     /// 读取设置项
@@ -333,6 +359,8 @@ async fn init_schema(db: &mut toasty::Db) -> Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         )",
+        // 历史查询按 project_id 过滤、按 id 取最新一条；旧库没有这个索引，补建（幂等）。
+        "CREATE INDEX IF NOT EXISTS idx_target_stats_project ON target_stats(project_id, id)",
     ];
     for &ddl in DDL {
         toasty::sql::statement(ddl).exec(db).await?;
@@ -410,7 +438,6 @@ mod tests {
         let mut info = ProjectInfo {
             name: "demo".to_string(),
             path: PathBuf::from("/tmp/demo"),
-            target_dir: None,
             target_dirs: Vec::new(),
             target_size: 1024,
             file_count: 0,
@@ -519,6 +546,55 @@ mod tests {
         assert_eq!(history.len(), 2, "历史应合并两条项目记录的数据");
         assert_eq!(history[0].size, 2000);
         assert_eq!(history[1].size, 1000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn target_cache_writes_merge_instead_of_overwriting() {
+        use crate::scan_state::TargetCacheEntry;
+
+        let db = temp_db("cache-merge");
+        let store = Store::open(&db.0).await.unwrap();
+
+        let mut first = TargetCache::new();
+        first.insert(
+            "a".to_string(),
+            TargetCacheEntry {
+                fingerprint: 1,
+                size: 10,
+                ..Default::default()
+            },
+        );
+        store.save_target_cache(&first).await.unwrap();
+
+        // 另一个写入者只带自己的条目：不能把 a 覆盖掉
+        let mut second = TargetCache::new();
+        second.insert(
+            "b".to_string(),
+            TargetCacheEntry {
+                fingerprint: 2,
+                size: 20,
+                ..Default::default()
+            },
+        );
+        store.save_target_cache(&second).await.unwrap();
+
+        let loaded = store.target_cache().await;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded["a"].size, 10);
+        assert_eq!(loaded["b"].size, 20);
+
+        // 同一个 key 以新值为准
+        let mut third = TargetCache::new();
+        third.insert(
+            "a".to_string(),
+            TargetCacheEntry {
+                fingerprint: 3,
+                size: 30,
+                ..Default::default()
+            },
+        );
+        store.save_target_cache(&third).await.unwrap();
+        assert_eq!(store.target_cache().await["a"].size, 30);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

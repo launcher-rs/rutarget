@@ -7,7 +7,7 @@ pub mod diagnose;
 
 use std::path::{Path, PathBuf};
 
-pub use diagnose::{CleanFailure, FailureKind, detect_in_use};
+pub use diagnose::{CleanFailure, FailureKind, detect_in_use, detect_in_use_many};
 use rutarget_core::{CancelToken, Result, targetdir};
 
 /// 清理级别
@@ -249,7 +249,8 @@ fn clean_with_cargo_all(
             .arg("--target-dir")
             .arg(target)
             .arg("--quiet")
-            .stdout(Stdio::piped())
+            // stdout 没有用途：不接管道，避免子进程输出填满管道缓冲后假死
+            .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // Windows GUI 程序没有控制台，启动 cargo 这类控制台子进程时系统会临时弹出
         // 一个黑框；CREATE_NO_WINDOW 抑制它，避免清理时窗口闪烁。仅 Windows 生效。

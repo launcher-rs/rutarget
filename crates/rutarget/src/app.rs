@@ -17,7 +17,7 @@ use rgpui::{
     prelude::*, px, rgb, size, uniform_list,
 };
 
-use rutarget_cleaner::{CleanLevel, clean_detailed_cancellable, detect_in_use};
+use rutarget_cleaner::{CleanLevel, clean_detailed_cancellable, detect_in_use_many};
 use rutarget_core::format::{format_count, format_date, format_relative_time, format_size};
 use rutarget_core::fsutil::project_key;
 use rutarget_core::scan_state::{
@@ -94,6 +94,20 @@ impl CleanProgress {
         }
         (self.expected > 0).then(|| (self.freed as f32 / self.expected as f32).clamp(0.0, 1.0))
     }
+}
+
+/// 本次清理预计删除的字节数（进度分母）：按级别取空间分解里对应的部分。
+///
+/// `All` / `CargoAll` 删除整个 target，其余级别只删对应产物；
+/// 没有分解数据（仅历史快照）时返回 0，进度条不显示百分比。
+fn expected_clean_bytes(info: &ProjectInfo, level: CleanLevel) -> u64 {
+    match level {
+        CleanLevel::Incremental => info.breakdown.as_ref().map(|b| b.incremental_size()),
+        CleanLevel::Debug => info.breakdown.as_ref().map(|b| b.debug_size()),
+        CleanLevel::Release => info.breakdown.as_ref().map(|b| b.release_size()),
+        CleanLevel::All | CleanLevel::CargoAll => Some(info.target_size),
+    }
+    .unwrap_or(0)
 }
 
 /// 清理进行中的状态栏文案，例如
@@ -377,10 +391,8 @@ fn format_clean_failures(failures: &[rutarget_cleaner::CleanFailure]) -> String 
 
 /// 检测待清理项目是否有正在运行的程序占用，生成对话框提醒文案
 fn busy_note(paths: &[PathBuf], level: CleanLevel) -> String {
-    let mut busy_files = Vec::new();
-    for path in paths {
-        busy_files.extend(detect_in_use(path));
-    }
+    // 整批共享一份检测预算，避免选中项目越多、UI 阻塞越久
+    let busy_files = detect_in_use_many(paths);
     if busy_files.is_empty() {
         return String::new();
     }
@@ -912,8 +924,9 @@ pub struct RutargetApp {
     clean_progress: Option<CleanProgress>,
     /// 正在后台补算文件数的项目 key（旧缓存没有文件数，点开详情时补算一次）
     file_count_pending: Option<String>,
-    /// 设置持久化任务（持有防 drop 取消）
-    settings_task: Option<Task<()>>,
+    /// 设置持久化任务：按设置 key 保存，同一个 key 只保留最新一个
+    /// （新值总是完整状态，取消旧任务安全），不同 key 的任务互不取消
+    settings_tasks: std::collections::HashMap<String, Task<()>>,
     /// 详情面板滚动句柄
     detail_scroll: ScrollHandle,
     /// 项目列表滚动句柄（用于绘制滚动条）
@@ -1056,7 +1069,6 @@ impl RutargetApp {
                 info: ProjectInfo {
                     name: s.name,
                     path: s.path.clone(),
-                    target_dir: (s.size > 0).then(|| s.path.join("target")),
                     // 历史库未保存 target-shim 等目录，后台扫描完成后会补全
                     target_dirs: Vec::new(),
                     target_size: s.size,
@@ -1104,7 +1116,7 @@ impl RutargetApp {
             clean_cancel: CancelToken::new(),
             clean_progress: None,
             file_count_pending: None,
-            settings_task: None,
+            settings_tasks: std::collections::HashMap::new(),
             detail_scroll: ScrollHandle::new(),
             list_scroll: UniformListScrollHandle::new(),
             tab_scroll: ScrollHandle::new(),
@@ -1163,6 +1175,14 @@ impl RutargetApp {
         }
     }
 
+    /// 记住一个设置写入任务：只替换同一个 key 的旧任务。
+    ///
+    /// 直接 `settings_task = Some(..)` 会在切换不同设置时把上一个在途写入
+    /// drop 掉（Task drop = 取消），导致无关设置丢失。
+    fn keep_settings_task(&mut self, key: &str, task: Task<()>) {
+        self.settings_tasks.insert(key.to_string(), task);
+    }
+
     /// 持久化已保存根目录列表
     fn persist_known_roots(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.store.clone() else {
@@ -1173,11 +1193,12 @@ impl RutargetApp {
             store.set_setting("known_roots", &text).await?;
             Ok(())
         });
-        self.settings_task = Some(cx.spawn(async move |_, _| {
+        let task = cx.spawn(async move |_, _| {
             if let Err(err) = task.await {
                 eprintln!("保存根目录列表失败: {err}");
             }
-        }));
+        });
+        self.keep_settings_task("known_roots", task);
     }
 
     /// 设置项目发现深度并持久化（1~8 层）
@@ -1189,11 +1210,12 @@ impl RutargetApp {
                 store.set_setting("scan_depth", &value).await?;
                 Ok(())
             });
-            self.settings_task = Some(cx.spawn(async move |_, _| {
+            let task = cx.spawn(async move |_, _| {
                 if let Err(err) = task.await {
                     eprintln!("保存扫描深度失败: {err}");
                 }
-            }));
+            });
+            self.keep_settings_task("scan_depth", task);
         }
         self.status = format!("扫描深度已设为 {} 层，下次扫描生效", self.scan_depth).into();
         cx.notify();
@@ -1359,11 +1381,12 @@ impl RutargetApp {
                 store.set_setting("columns", &text).await?;
                 Ok(())
             });
-            self.settings_task = Some(cx.spawn(async move |_, _| {
+            let task = cx.spawn(async move |_, _| {
                 if let Err(err) = task.await {
                     eprintln!("保存显示列失败: {err}");
                 }
-            }));
+            });
+            self.keep_settings_task("columns", task);
         }
         cx.notify();
     }
@@ -1429,7 +1452,6 @@ impl RutargetApp {
                 info: ProjectInfo {
                     name,
                     path: dir,
-                    target_dir: None,
                     target_dirs: Vec::new(),
                     target_size: 0,
                     file_count: 0,
@@ -1478,10 +1500,11 @@ impl RutargetApp {
             cx.notify();
             return;
         }
-        // 新一轮：递增代次并重置令牌（旧轮次的迟到回调会被代次校验丢弃）
+        // 新一轮：递增代次并换用独立令牌。旧任务手上的旧令牌永远保持取消态，
+        // 不会因为新一轮 reset() 而“复活”继续写缓存。
         self.scan_generation = self.scan_generation.wrapping_add(1);
         let generation = self.scan_generation;
-        self.scan_cancel.reset();
+        self.scan_cancel = CancelToken::new();
         let cancel = self.scan_cancel.clone();
         self.scanning = true;
         self.set_scan_status(if roots.len() == 1 {
@@ -1702,7 +1725,6 @@ impl RutargetApp {
                                     .map(|n| n.to_string_lossy().into_owned())
                                     .unwrap_or_default(),
                                 path: p.dir,
-                                target_dir: None,
                                 target_dirs: Vec::new(),
                                 target_size: 0,
                                 file_count: 0,
@@ -1720,12 +1742,20 @@ impl RutargetApp {
                         live_size: None,
                     });
                 }
+                // 详情选中项按项目 key 迁移：行会被整体替换并重新排序，按下标会错位。
+                let detail_key = this
+                    .detail_ix
+                    .and_then(|ix| this.rows.get(ix))
+                    .map(|row| project_key(&row.info.path));
                 this.rows = rows;
                 // Preserve user's selected sort (including when showing cached rows during scan).
                 this.sort_rows();
-                this.detail_ix = this
-                    .detail_ix
-                    .and_then(|ix| this.rows.get(ix).map(|_| ix))
+                this.detail_ix = detail_key
+                    .and_then(|key| {
+                        this.rows
+                            .iter()
+                            .position(|row| project_key(&row.info.path) == key)
+                    })
                     .or_else(|| this.rows.first().map(|_| 0));
                 this.reset_detail_scroll();
                 if missed_n == 0 {
@@ -1789,6 +1819,12 @@ impl RutargetApp {
                         )
                     })
                     .await;
+
+                // 取消后本批可能是“部分统计”（analyzer 只 break 不报错）：
+                // 整批丢弃，绝不能把部分体积写进缓存或标记为「最新」。
+                if cancel.is_cancelled() {
+                    break;
+                }
 
                 // 拆成 UI 更新（按 key 定位行）与后台状态（缓存/done），避免跨闭包转移所有权。
                 // 不能用 missed_dirs 的下标：阶段 1 已排序，且缓存命中行排在占位行之前。
@@ -1881,7 +1917,10 @@ impl RutargetApp {
                 this.sort_rows();
                 this.target_cache = updated_cache;
                 this.scanning = false;
-                this.detail_ix = this.rows.first().map(|_| 0);
+                // 保留用户当前选中的项目；没有选中时才回落到第一行
+                if this.detail_ix.is_none() {
+                    this.detail_ix = this.rows.first().map(|_| 0);
+                }
                 this.reset_detail_scroll();
                 this.ensure_detail_visible(cx);
                 this.remember_roots(&scanned_roots);
@@ -2127,6 +2166,27 @@ impl RutargetApp {
             }
             updated.push(info);
         }
+        // 重算后的新体积同步进体积缓存：否则下次启动指纹不匹配，又要全量重扫。
+        // 存储层按条目合并，扫描并发写入时也不会互相覆盖。
+        let scanner = Scanner::new();
+        let mut cache_entries = TargetCache::new();
+        for info in &updated {
+            if let Some(entry) = scanner.cache_entry(info) {
+                cache_entries.insert(project_key(&info.path), entry);
+            }
+        }
+        if !cache_entries.is_empty() {
+            for (key, entry) in &cache_entries {
+                self.target_cache.insert(key.clone(), entry.clone());
+            }
+            if let Some(store) = self.store.clone() {
+                let task = rgpui::tokio::Tokio::spawn_result(cx, async move {
+                    store.save_target_cache(&cache_entries).await?;
+                    Ok(())
+                });
+                task.detach();
+            }
+        }
         self.sort_rows();
         self.persist_snapshot(updated, cx);
         cx.notify();
@@ -2202,21 +2262,25 @@ impl RutargetApp {
                     .unwrap_or(DataState::Scanned)
             })
             .collect();
-        // 进度分母：target 大小（字节）与 target 里的文件数（扫描时已统计）。
-        // 文件数没有时退回字节进度。
+        // 进度分母：按级别取本次实际要删除的部分。用整个 target 会让
+        // incremental/debug/release 级别永远到不了 100%。
+        // 文件数只有「全部」级别有准确总数，其余级别退回字节进度。
         let expected: Vec<u64> = targets
             .iter()
             .map(|p| {
                 self.rows
                     .iter()
                     .find(|r| project_key(&r.info.path) == project_key(p))
-                    .map(|r| r.info.target_size)
+                    .map(|r| expected_clean_bytes(&r.info, level))
                     .unwrap_or(0)
             })
             .collect();
         let expected_files: Vec<u64> = targets
             .iter()
             .map(|p| {
+                if level != CleanLevel::All {
+                    return 0;
+                }
                 self.rows
                     .iter()
                     .find(|r| project_key(&r.info.path) == project_key(p))
@@ -2613,8 +2677,12 @@ impl RutargetApp {
                 if desc { ord.reverse() } else { ord }
             }),
         }
-        self.detail_ix =
-            detail_path.and_then(|path| self.rows.iter().position(|row| row.info.path == path));
+        self.detail_ix = detail_path.and_then(|path| {
+            let key = project_key(&path);
+            self.rows
+                .iter()
+                .position(|row| project_key(&row.info.path) == key)
+        });
     }
 
     /// 点击表头：同列切换升/降序，换列使用该列的默认方向
@@ -2639,11 +2707,12 @@ impl RutargetApp {
                 store.set_setting("sort", &key).await?;
                 Ok(())
             });
-            self.settings_task = Some(cx.spawn(async move |_, _| {
+            let task = cx.spawn(async move |_, _| {
                 if let Err(err) = task.await {
                     eprintln!("保存排序方式失败: {err}");
                 }
-            }));
+            });
+            self.keep_settings_task("sort", task);
         }
         cx.notify();
     }
@@ -3688,7 +3757,6 @@ impl RutargetApp {
             .unwrap_or_else(|| "—".to_string());
 
         // 空间分解
-        // 空间分解
         let mut breakdown: Vec<rgpui::AnyElement> = Vec::new();
         match &info.breakdown {
             Some(b) => {
@@ -4432,7 +4500,7 @@ impl Render for RutargetApp {
                     ),
             )
             .child(self.render_status_bar())
-            // 清理进度条：紧贴状态栏上方，只在清理进行中显示
+            // 清理进度条：贴在状态栏下方，只在清理进行中显示
             .when_some(clean_bar, |this, (ratio, name, index, total)| {
                 this.child(
                     div()
@@ -4554,6 +4622,50 @@ mod tests {
         assert_eq!(DataState::Refreshing.display(true, true).0, "统计中");
         // 扫描结束后回到正常文案
         assert_eq!(DataState::Refreshing.display(false, false).0, "未刷新");
+    }
+
+    /// 清理进度分母必须按级别取值：incremental 级别不能用整个 target 的大小
+    #[test]
+    fn clean_expected_bytes_follow_level() {
+        use rutarget_core::{ProfileBreakdown, TargetBreakdown};
+
+        let info = ProjectInfo {
+            name: "demo".to_string(),
+            path: PathBuf::from("C:/work/demo"),
+            target_dirs: Vec::new(),
+            target_size: 1000,
+            file_count: 10,
+            breakdown: Some(TargetBreakdown {
+                total: 1000,
+                profiles: vec![
+                    ProfileBreakdown {
+                        name: "debug".to_string(),
+                        total: 600,
+                        incremental: 100,
+                        ..Default::default()
+                    },
+                    ProfileBreakdown {
+                        name: "release".to_string(),
+                        total: 300,
+                        incremental: 50,
+                        ..Default::default()
+                    },
+                ],
+                other: 100,
+            }),
+            target_breakdowns: Vec::new(),
+            last_build: None,
+        };
+
+        assert_eq!(expected_clean_bytes(&info, CleanLevel::Incremental), 150);
+        assert_eq!(expected_clean_bytes(&info, CleanLevel::Debug), 600);
+        assert_eq!(expected_clean_bytes(&info, CleanLevel::Release), 300);
+        assert_eq!(expected_clean_bytes(&info, CleanLevel::All), 1000);
+
+        // 仅历史快照（无分解）时退回 0：进度条只显示已释放量
+        let mut bare = info.clone();
+        bare.breakdown = None;
+        assert_eq!(expected_clean_bytes(&bare, CleanLevel::Debug), 0);
     }
 
     /// 状态栏统一由清理/扫描两部分派生，清理永远在前且不会被扫描覆盖
