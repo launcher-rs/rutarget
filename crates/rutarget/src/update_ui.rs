@@ -97,14 +97,28 @@ impl RutargetApp {
                     .await;
                 }
                 Err(err) => {
-                    let _ = show_prompt(
+                    let text = err.to_string();
+                    // 限流时给出可理解的说明；其他错误保留原始信息
+                    let detail = if is_rate_limit_error(&text) {
+                        format!(
+                            "GitHub 接口访问频率受限（未登录请求每 IP 每小时 60 次），请稍后再试。\n\n原始错误：{text}"
+                        )
+                    } else {
+                        text
+                    };
+                    let choice = show_prompt(
                         cx,
                         window_handle,
                         "检查更新失败",
-                        &err.to_string(),
-                        &["好的"],
+                        &detail,
+                        &["好的", "打开发布页"],
                     )
                     .await;
+                    if choice == 1 {
+                        let config = updater::updater_config(Vec::new(), false);
+                        let _ = updater::run_blocking(move || updater::open_release_page(&config))
+                            .await;
+                    }
                 }
             }
         })
@@ -217,40 +231,79 @@ impl RutargetApp {
 
         let finish_weak = cx.entity().downgrade();
         let window_handle = window.window_handle();
-        let job_tx = tx.clone();
-        drop(tx);
 
         cx.spawn(async move |_this, cx: &mut AsyncApp| {
             let dest = updater::updates_dir();
-            let result = updater::run_blocking(move || {
-                updater::try_configs(configs, |config| {
-                    updater::download_and_stage(config, &asset, &version, &dest, |progress| {
-                        let _ = job_tx.send(progress);
+            // 失败后允许重试：保留 asset/version/configs，每次尝试重新克隆
+            loop {
+                let attempt_tx = tx.clone();
+                let attempt_configs = configs.clone();
+                let attempt_asset = asset.clone();
+                let attempt_version = version.clone();
+                let attempt_dest = dest.clone();
+                let result = updater::run_blocking(move || {
+                    updater::try_configs(attempt_configs, |config| {
+                        updater::download_and_stage(
+                            config,
+                            &attempt_asset,
+                            &attempt_version,
+                            &attempt_dest,
+                            |progress| {
+                                let _ = attempt_tx.send(progress);
+                            },
+                        )
                     })
                 })
-            })
-            .await;
+                .await;
 
-            match result {
-                Ok(path) => {
-                    // 下载完成：立刻切到「下载完成」状态，再弹确认框。
-                    let _ = finish_weak.update(cx, |app, cx| {
-                        app.update_status = UpdateStatus::downloaded();
-                        cx.notify();
-                    });
-                    let _ = confirm_and_install(path, window_handle, cx).await;
-                }
-                Err(err) => {
-                    let _ = show_prompt(
-                        cx,
-                        window_handle,
-                        "下载更新失败",
-                        &err.to_string(),
-                        &["好的"],
-                    )
-                    .await;
+                match result {
+                    Ok(path) => {
+                        // 下载完成：立刻切到「下载完成」状态，再弹确认框。
+                        let _ = finish_weak.update(cx, |app, cx| {
+                            app.update_status = UpdateStatus::downloaded();
+                            cx.notify();
+                        });
+                        let _ = confirm_and_install(path, window_handle, cx).await;
+                        break;
+                    }
+                    Err(err) => {
+                        // 失败期间不再显示「正在下载」，避免状态栏与错误框矛盾
+                        let _ = finish_weak.update(cx, |app, cx| {
+                            app.update_status = UpdateStatus::default();
+                            cx.notify();
+                        });
+                        let detail = download_error_detail(&err.to_string());
+                        let choice = show_prompt(
+                            cx,
+                            window_handle,
+                            "下载更新失败",
+                            &detail,
+                            &["好的", "重试", "打开发布页"],
+                        )
+                        .await;
+                        match choice {
+                            1 => {
+                                let _ = finish_weak.update(cx, |app, cx| {
+                                    app.update_status = UpdateStatus::downloading();
+                                    cx.notify();
+                                });
+                                continue;
+                            }
+                            2 => {
+                                let config = updater::updater_config(Vec::new(), false);
+                                let _ = updater::run_blocking(move || {
+                                    updater::open_release_page(&config)
+                                })
+                                .await;
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
                 }
             }
+            // 释放最后一个发送端，进度泵随之退出
+            drop(tx);
             let _ = finish_weak.update(cx, |app, cx| {
                 app.update_status = UpdateStatus::default();
                 cx.notify();
@@ -370,6 +423,41 @@ async fn confirm_and_install(
     }
 }
 
+/// 是否为 GitHub API 限流错误（匿名请求每 IP 每小时 60 次）。
+fn is_rate_limit_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("rate limit") || (lower.contains("403") && lower.contains("api.github.com"))
+}
+
+/// 下载失败的友好说明：网络类错误给出可操作建议，其余保留原始错误。
+fn download_error_detail(text: &str) -> String {
+    if is_rate_limit_error(text) {
+        return format!(
+            "GitHub 接口访问频率受限（未登录请求每 IP 每小时 60 次），请稍后再试。\n\n原始错误：{text}"
+        );
+    }
+    let lower = text.to_lowercase();
+    let network = [
+        "error sending request",
+        "connection",
+        "timed out",
+        "timeout",
+        "dns",
+        "proxy",
+        "tcp",
+        "network",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint));
+    if network {
+        format!(
+            "无法连接 GitHub 下载更新包：可能是网络超时、被防火墙/代理拦截，或下载地址不可达。\n请检查网络或代理设置后重试，也可以打开发布页手动下载。\n\n原始错误：{text}"
+        )
+    } else {
+        text.to_string()
+    }
+}
+
 /// 排空进度 channel，返回 (最新进度, 发送端是否已断开)。
 fn drain_latest_progress(
     rx: &mpsc::Receiver<updater::DownloadProgress>,
@@ -396,7 +484,7 @@ mod tests {
 
     use crate::update as updater;
 
-    use super::drain_latest_progress;
+    use super::{download_error_detail, drain_latest_progress, is_rate_limit_error};
 
     #[test]
     fn drain_keeps_only_latest_progress() {
@@ -424,5 +512,27 @@ mod tests {
         assert!(latest.is_none());
         assert!(!disconnected);
         drop(tx);
+    }
+
+    #[test]
+    fn rate_limit_errors_are_recognized() {
+        assert!(is_rate_limit_error(
+            "HTTP status client error (403 rate limit exceeded) for url (https://api.github.com/repos/launcher-rs/rutarget/releases/latest)"
+        ));
+        assert!(!is_rate_limit_error(
+            "error sending request for url (https://api.github.com/repos/launcher-rs/rutarget/releases/latest)"
+        ));
+        assert!(!is_rate_limit_error("404 not found"));
+    }
+
+    #[test]
+    fn download_errors_get_friendly_network_hint() {
+        let raw = "error sending request for url (https://github.com/launcher-rs/rutarget/releases/download/v0.3.0/rutarget-windows-x86_64.zip)";
+        let detail = download_error_detail(raw);
+        assert!(detail.contains("网络"), "{detail}");
+        assert!(detail.contains(raw), "应保留原始错误：{detail}");
+
+        // 非网络错误保持原文
+        assert_eq!(download_error_detail("404 not found"), "404 not found");
     }
 }

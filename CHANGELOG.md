@@ -2,6 +2,12 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.1] - 2026-12-23
+
+### 修复
+
+- **更新失败提示不够友好**：检查更新遇到 GitHub 限流（403）时说明原因与稍后重试的建议；下载失败时区分网络错误并给出排查建议，同时提供「重试」和「打开发布页」按钮。
+
 ## [0.3.0] - 2026-12-23
 
 ### 变更
@@ -79,3 +85,4 @@
 
 [0.2.0]: https://github.com/launcher-rs/rutarget/releases/tag/v0.2.0
 [0.3.0]: https://github.com/launcher-rs/rutarget/releases/tag/v0.3.0
+[0.3.1]: https://github.com/launcher-rs/rutarget/releases/tag/v0.3.1

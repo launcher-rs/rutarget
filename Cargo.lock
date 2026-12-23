@@ -6624,7 +6624,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rutarget"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -6640,21 +6640,21 @@ dependencies = [
 
 [[package]]
 name = "rutarget-analyzer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rutarget-core",
 ]
 
 [[package]]
 name = "rutarget-cleaner"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rutarget-core",
 ]
 
 [[package]]
 name = "rutarget-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "rutarget-cleaner",
@@ -6665,7 +6665,7 @@ dependencies = [
 
 [[package]]
 name = "rutarget-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -6682,7 +6682,7 @@ dependencies = [
 
 [[package]]
 name = "rutarget-scanner"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ignore",
  "rutarget-analyzer",
